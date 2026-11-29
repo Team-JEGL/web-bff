@@ -3,7 +3,6 @@ package com.github.teamjegl.bff
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.http.HttpStatus
-import org.springframework.http.ProblemDetail
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken
 import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository
@@ -37,6 +36,7 @@ class SessionHttp(
     private val requests: HttpSessionOAuth2AuthorizationRequestRepository,
     private val authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
     private val issuerLogout: IssuerLogout,
+    private val problems: ProblemResponses,
 ) {
     private val resolver =
         DefaultOAuth2AuthorizationRequestResolver(clients, "/api/v1/auth/login").apply {
@@ -59,18 +59,14 @@ class SessionHttp(
         @RequestParam(defaultValue = "/") returnTo: String,
         request: HttpServletRequest,
         response: HttpServletResponse,
-    ): ProblemDetail? {
+    ) {
         if (!validReturnTo(returnTo)) {
-            return ProblemDetail.forStatus(HttpStatus.BAD_REQUEST).apply {
-                setProperty("code", "BFF_RETURN_TO_INVALID")
-                instance = URI.create(request.requestURI)
-            }
+            return problems.write(request, response, HttpStatus.BAD_REQUEST, "BFF_RETURN_TO_INVALID")
         }
         val authorization = requireNotNull(resolver.resolve(request, "platform"))
         request.getSession().setAttribute(RETURN_TO, returnTo)
         requests.saveAuthorizationRequest(authorization, request, response)
         redirect(response, authorization.authorizationRequestUri)
-        return null
     }
 
     @PostMapping("/api/v1/auth/logout")
@@ -106,18 +102,4 @@ internal fun redirect(
 ) {
     response.status = HttpStatus.FOUND.value()
     response.setHeader("Location", location)
-}
-
-internal fun problem(
-    request: HttpServletRequest,
-    response: HttpServletResponse,
-    status: HttpStatus,
-    code: String,
-) {
-    response.status = status.value()
-    response.contentType = "application/problem+json"
-    val instance = URI.create(request.requestURI).rawPath
-    response.writer.write(
-        """{"type":"about:blank","title":"${status.reasonPhrase}","status":${status.value()},"code":"$code","instance":"$instance"}""",
-    )
 }

@@ -55,10 +55,11 @@ class SessionSecurity {
         authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
         codeExchange: RestClientAuthorizationCodeTokenResponseClient,
         userTokens: UserTokens,
+        problems: ProblemResponses,
     ): SecurityFilterChain {
         val csrf = HttpSessionCsrfTokenRepository().apply { setHeaderName("X-CSRF-Token") }
         return http
-            .addFilterBefore(SessionBoundary(policy), SecurityContextHolderFilter::class.java)
+            .addFilterBefore(SessionBoundary(policy, problems), SecurityContextHolderFilter::class.java)
             .authorizeHttpRequests {
                 it
                     .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
@@ -75,7 +76,7 @@ class SessionSecurity {
                 it.csrfTokenRepository(csrf).csrfTokenRequestHandler(XorCsrfTokenRequestAttributeHandler())
             }.exceptionHandling {
                 it.authenticationEntryPoint { request, response, _ ->
-                    problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+                    problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
                 }
                 it.accessDeniedHandler { request, response, failure ->
                     val status = HttpStatus.FORBIDDEN
@@ -85,7 +86,7 @@ class SessionSecurity {
                         } else {
                             "BFF_FORBIDDEN"
                         }
-                    problem(request, response, status, code)
+                    problems.write(request, response, status, code)
                 }
             }.oauth2Login { login ->
                 login
@@ -141,13 +142,19 @@ class SessionSecurity {
 
 private class SessionBoundary(
     private val policy: BffPolicy,
+    private val problems: ProblemResponses,
 ) : OncePerRequestFilter() {
+    private val safeMethods = setOf("GET", "HEAD", "OPTIONS", "TRACE")
+
     override fun doFilterInternal(
         request: HttpServletRequest,
         response: HttpServletResponse,
         chain: FilterChain,
     ) {
         response.setHeader("Cache-Control", "no-store")
+        if (request.method !in safeMethods && !allowedOrigin(request)) {
+            return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
+        }
         val session = request.getSession(false)
         val expiresAt = session?.getAttribute(EXPIRES_AT) as? Instant
         if (expiresAt != null && !expiresAt.isAfter(Instant.now())) {
@@ -155,16 +162,17 @@ private class SessionBoundary(
         }
         val logoutPath = request.servletPath == "/api/v1/auth/logout" || request.requestURI == "/api/v1/auth/logout"
         if (logoutPath && request.method == HttpMethod.POST.name()) {
-            val origin = request.getHeader("Origin")
-            val allowed = origin?.let { it == policy.browserOrigin.toString() } ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
-            if (!allowed) return problem(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
             if (request.getSession(false)?.getAttribute(EXPIRES_AT) == null) {
-                return problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+                return problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
             }
             if (request.getHeader("X-CSRF-Token").isNullOrBlank()) {
-                return problem(request, response, HttpStatus.FORBIDDEN, "BFF_CSRF_INVALID")
+                return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_CSRF_INVALID")
             }
         }
         chain.doFilter(request, response)
     }
+
+    private fun allowedOrigin(request: HttpServletRequest): Boolean =
+        request.getHeader("Origin")?.let { it == policy.browserOrigin.toString() }
+            ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
 }

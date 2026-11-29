@@ -11,6 +11,7 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 | `BFF_POST_LOGOUT_REDIRECT_URI` | 같은 출처의 OP에 등록된 로그아웃 후 이동 URL |
 | `BFF_SIGNING_JWK` | 시크릿 저장소가 마운트한 비공개 RS256 RSA JWK 파일 경로 |
 | `BFF_SCOPES` | 등록된 사용자 스코프. `openid`와 적어도 하나의 audience 매핑 스코프 필요 |
+| `BFF_ACCESS_TOKEN_AUDIENCE` | 로그인용 Access Token에 반드시 포함되어야 하는 대상. 요청 스코프의 audience 매핑과 일치해야 함 |
 | `BFF_SESSION_LIFETIME` | 로그인 이후 절대 수명 |
 | `BFF_IDLE_TIMEOUT` | Redis 세션 유휴 타임아웃 |
 | `SPRING_DATA_REDIS_URL` | 환경에서 주입하는 Redis 연결 URL |

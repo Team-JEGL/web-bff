@@ -34,6 +34,7 @@ data class BffPolicy(
     val sessionLifetime: Duration,
     val idleTimeout: Duration,
     val scopes: Set<String>,
+    val accessTokenAudience: String,
     val clientId: String = "web-bff",
 ) {
     init {
@@ -44,6 +45,7 @@ data class BffPolicy(
         require(browserOrigin.rawPath.isEmpty() && browserOrigin.rawQuery == null && browserOrigin.rawFragment == null)
         require(postLogoutRedirectUri.toString().startsWith("$browserOrigin/"))
         require(sessionLifetime > Duration.ZERO && idleTimeout > Duration.ZERO && "openid" in scopes)
+        require(accessTokenAudience.isNotBlank())
     }
 }
 

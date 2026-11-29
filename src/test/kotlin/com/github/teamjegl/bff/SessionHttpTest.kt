@@ -7,6 +7,7 @@ import com.nimbusds.jose.Payload
 import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.crypto.RSASSAVerifier
 import com.nimbusds.jose.jwk.JWKSet
+import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
@@ -14,17 +15,21 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import jakarta.servlet.http.Cookie
 import org.assertj.core.api.Assertions.assertThat
+import org.hamcrest.Matchers.matchesPattern
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.http.HttpMethod
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
@@ -81,8 +86,7 @@ class SessionHttpTest(
         for (returnTo in listOf("//evil.invalid", "///evil.invalid", "/%2Fevil.invalid")) {
             mvc
                 .perform(get("/api/v1/auth/login").param("returnTo", returnTo))
-                .andExpect(status().isBadRequest)
-                .andExpect(jsonPath("$.code").value("BFF_RETURN_TO_INVALID"))
+                .expectProblem(400, "BFF_RETURN_TO_INVALID", "/api/v1/auth/login")
         }
 
         mvc
@@ -95,13 +99,23 @@ class SessionHttpTest(
     fun `logout requires a session and rejects cross-origin requests`() {
         mvc
             .perform(post("/api/v1/auth/logout").header("Origin", "https://evil.invalid"))
-            .andExpect(status().isForbidden)
-            .andExpect(jsonPath("$.code").value("BFF_ORIGIN_NOT_ALLOWED"))
+            .expectProblem(403, "BFF_ORIGIN_NOT_ALLOWED", "/api/v1/auth/logout")
 
         mvc
             .perform(post("/api/v1/auth/logout").header("Origin", "https://platform.invalid"))
-            .andExpect(status().isUnauthorized)
-            .andExpect(jsonPath("$.code").value("BFF_SESSION_REQUIRED"))
+            .expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/auth/logout")
+    }
+
+    @Test
+    fun `origin validation applies to unsafe methods beyond logout`() {
+        for (method in listOf(HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE)) {
+            mvc
+                .perform(
+                    request(method, "/api/v1/session")
+                        .header("Origin", "https://evil.invalid")
+                        .header("Sec-Fetch-Site", "same-origin"),
+                ).expectProblem(403, "BFF_ORIGIN_NOT_ALLOWED", "/api/v1/session")
+        }
     }
 
     @Test
@@ -155,9 +169,45 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `callback rejects a string audience even when it is signed by the issuer`() {
-        val (_, callback) = attemptLogin("auth-service")
-        callback.andExpect(header().string("Location", "/login?error=BFF_LOGIN_FAILED"))
+    fun `callback accepts the expected audience as a string or in a multi-audience array`() {
+        for (audience in listOf("auth-service", listOf("other-service", "auth-service"))) {
+            val (_, callback) = attemptLogin(audience)
+            callback.andExpect(header().string("Location", "/me"))
+        }
+    }
+
+    @Test
+    fun `callback rejects access tokens missing the expected audience`() {
+        for (audience in listOf("other-service", listOf("other-service"), emptyList<String>())) {
+            val (_, callback) = attemptLogin(audience)
+            callback.andExpect(header().string("Location", "/login?error=BFF_LOGIN_FAILED"))
+        }
+    }
+
+    @Test
+    fun `callback rejects ID tokens with invalid nonce audience expiry or signature`() {
+        for (invalid in IdTokenFault.entries) {
+            val (anonymous, callback) = attemptLogin(idTokenFault = invalid)
+            callback.andExpect(header().string("Location", "/login?error=BFF_LOGIN_FAILED"))
+            mvc
+                .perform(get("/api/v1/session").cookie(anonymous))
+                .andExpect(jsonPath("$.authenticated").value(false))
+        }
+    }
+
+    private fun ResultActions.expectProblem(
+        statusCode: Int,
+        code: String,
+        path: String,
+    ) {
+        andExpect(status().`is`(statusCode))
+            .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+            .andExpect(jsonPath("$.type").value("urn:team-jegl:problem:${code.lowercase().replace('_', '-')}"))
+            .andExpect(jsonPath("$.title").isNotEmpty)
+            .andExpect(jsonPath("$.status").value(statusCode))
+            .andExpect(jsonPath("$.instance").value(path))
+            .andExpect(jsonPath("$.code").value(code))
+            .andExpect(jsonPath("$.traceId").value(matchesPattern("[0-9a-f]{32}")))
     }
 
     private fun assertInvalidCsrf(
@@ -172,8 +222,7 @@ class SessionHttpTest(
                         .header("Origin", "https://platform.invalid")
                         .header("X-CSRF-Token", headerValue)
                         .param("_csrf", csrf),
-                ).andExpect(status().isForbidden)
-                .andExpect(jsonPath("$.code").value("BFF_CSRF_INVALID"))
+                ).expectProblem(403, "BFF_CSRF_INVALID", "/api/v1/auth/logout")
         }
         mvc
             .perform(
@@ -181,11 +230,13 @@ class SessionHttpTest(
                     .cookie(signedIn)
                     .header("Origin", "https://platform.invalid")
                     .param("_csrf", csrf),
-            ).andExpect(status().isForbidden)
-            .andExpect(jsonPath("$.code").value("BFF_CSRF_INVALID"))
+            ).expectProblem(403, "BFF_CSRF_INVALID", "/api/v1/auth/logout")
     }
 
-    private fun attemptLogin(audience: Any = listOf("auth-service")): Pair<Cookie, ResultActions> {
+    private fun attemptLogin(
+        audience: Any = listOf("auth-service"),
+        idTokenFault: IdTokenFault? = null,
+    ): Pair<Cookie, ResultActions> {
         val login =
             mvc
                 .perform(get("/api/v1/auth/login").param("returnTo", "/me"))
@@ -197,6 +248,7 @@ class SessionHttpTest(
         nonce = authorization.getValue("nonce")
         challenge = authorization.getValue("code_challenge")
         accessAudience = audience
+        fault = idTokenFault
 
         val callback =
             mvc
@@ -213,6 +265,13 @@ class SessionHttpTest(
 
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
 
+    private enum class IdTokenFault {
+        NONCE,
+        AUDIENCE,
+        EXPIRED,
+        SIGNATURE,
+    }
+
     companion object {
         private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
 
@@ -226,9 +285,13 @@ class SessionHttpTest(
         private lateinit var accessAudience: Any
 
         @Volatile
+        private var fault: IdTokenFault? = null
+
+        @Volatile
         private var revoked: String? = null
 
         private val signingKey = RSAKeyGenerator(2048).keyID("issuer").generate()
+        private val untrustedKey = RSAKeyGenerator(2048).keyID(signingKey.keyID).generate()
         private val assertionKey = RSAKeyGenerator(2048).keyID("test-client").algorithm(JWSAlgorithm.RS256).generate()
 
         @Container
@@ -289,7 +352,7 @@ class SessionHttpTest(
                 exchange.json("""{"error":"invalid_grant"}""", 400)
                 return
             }
-            val id = token(listOf("web-bff")) { claim("nonce", nonce) }
+            val id = idToken(fault)
             val access =
                 token(accessAudience) {
                     claim("client_id", "web-bff")
@@ -317,8 +380,21 @@ class SessionHttpTest(
             exchange.json("{}", if (revoked != null) 200 else 400)
         }
 
+        private fun idToken(fault: IdTokenFault?): String {
+            val audience = if (fault == IdTokenFault.AUDIENCE) "another-client" else "web-bff"
+            val key = if (fault == IdTokenFault.SIGNATURE) untrustedKey else signingKey
+            return token(listOf(audience), key) {
+                claim("nonce", if (fault == IdTokenFault.NONCE) "non-matching-nonce" else nonce)
+                if (fault == IdTokenFault.EXPIRED) {
+                    issueTime(Date.from(Instant.now().minusSeconds(900)))
+                    expirationTime(Date.from(Instant.now().minusSeconds(600)))
+                }
+            }
+        }
+
         private fun token(
             audience: Any,
+            key: RSAKey = signingKey,
             claims: JWTClaimsSet.Builder.() -> Unit,
         ): String {
             val now = Instant.now()
@@ -333,10 +409,10 @@ class SessionHttpTest(
                     .build()
             val signed =
                 JWSObject(
-                    JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signingKey.keyID).build(),
+                    JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.keyID).build(),
                     Payload(payload.toJSONObject() + ("aud" to audience)),
                 )
-            signed.sign(RSASSASigner(signingKey))
+            signed.sign(RSASSASigner(key))
             return signed.serialize()
         }
 
@@ -362,6 +438,7 @@ class SessionHttpTest(
                 "bff.session-lifetime" to { "8h" },
                 "bff.idle-timeout" to { "30m" },
                 "bff.scopes" to { "openid,auth.account:read" },
+                "bff.access-token-audience" to { "auth-service" },
                 "bff.post-logout-redirect-uri" to { "https://platform.invalid/" },
             ).forEach { (name, supplier) -> registry.add(name) { supplier() } }
         }
