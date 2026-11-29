@@ -20,8 +20,9 @@ OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callbac
 유휴·절대 수명과 운영 URL/스코프는 환경별 값이다. Redis 접근은 BFF로 제한한다.
 
 로그아웃에서는 로컬 세션을 먼저 폐기하고 OP에 refresh token 폐기를 요청한다.
-현재 auth-service에는 로그아웃 후 이동 URL 등록과 Back-Channel Logout 송신이 없어
-OP 로그아웃의 실제 동작은 해당 기능 지원 후 함께 검증한다.
+현재 auth-service의 OIDC 로그아웃 처리는 "id_token_hint"를 요구하며,
+로그아웃 후 이동 URL 등록과 Back-Channel Logout 송신도 지원 범위에 포함되지 않았다.
+토큰을 브라우저에 전달하지 않는 형태의 OP 로그아웃은 auth-service 연동 과제로 남는다.
 토큰 갱신은 하위 서비스 호출을 도입할 때 적용한다.
 
 `./gradlew build`는 Redis Testcontainers와 모의 OIDC 발급자 통합 테스트,

@@ -3,6 +3,7 @@ package com.github.teamjegl.bff
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
+import com.nimbusds.jose.crypto.RSASSAVerifier
 import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
@@ -32,7 +33,9 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.time.Instant
+import java.util.Base64
 import java.util.Date
 
 @SpringBootTest
@@ -72,10 +75,12 @@ class SessionHttpTest(
             .contains("code_challenge_method=S256", "state=", "nonce=")
             .doesNotContain("code_verifier", "client_assertion")
 
-        mvc
-            .perform(get("/api/v1/auth/login").param("returnTo", "//evil.invalid"))
-            .andExpect(status().isBadRequest)
-            .andExpect(jsonPath("$.code").value("BFF_RETURN_TO_INVALID"))
+        for (returnTo in listOf("//evil.invalid", "///evil.invalid", "/%2Fevil.invalid")) {
+            mvc
+                .perform(get("/api/v1/auth/login").param("returnTo", returnTo))
+                .andExpect(status().isBadRequest)
+                .andExpect(jsonPath("$.code").value("BFF_RETURN_TO_INVALID"))
+        }
 
         mvc
             .perform(get("/api/v1/auth/callback").param("state", "invalid").param("code", "invalid"))
@@ -98,29 +103,7 @@ class SessionHttpTest(
 
     @Test
     fun `callback rotates the session and logout validates CSRF before revoking the refresh token`() {
-        val login =
-            mvc
-                .perform(get("/api/v1/auth/login").param("returnTo", "/me"))
-                .andExpect(status().isFound)
-                .andReturn()
-                .response
-        val anonymous = cookie(login.getHeader("Set-Cookie"))
-        val authorization = form(URI.create(requireNotNull(login.redirectedUrl)).rawQuery)
-        nonce = authorization.getValue("nonce")
-        challenge = authorization.getValue("code_challenge")
-
-        val callback =
-            mvc
-            .perform(
-                get("/api/v1/auth/callback")
-                    .cookie(anonymous)
-                    .param("state", authorization.getValue("state"))
-                    .param("code", "mock-code"),
-            ).andExpect(status().isFound)
-                .andExpect(header().string("Location", "/me"))
-                .andReturn()
-                .response
-        val signedIn = cookie(callback.getHeader("Set-Cookie"))
+        val (anonymous, signedIn) = signIn()
         assertThat(signedIn.value).isNotEqualTo(anonymous.value)
 
         mvc
@@ -147,11 +130,11 @@ class SessionHttpTest(
         val logout =
             mvc
                 .perform(
-                post("/api/v1/auth/logout")
-                .cookie(signedIn)
-                    .header("Sec-Fetch-Site", "same-origin")
-                    .header("X-CSRF-Token", csrf),
-            ).andExpect(status().isOk)
+                    post("/api/v1/auth/logout")
+                        .cookie(signedIn)
+                        .header("Sec-Fetch-Site", "same-origin")
+                        .header("X-CSRF-Token", csrf),
+                ).andExpect(status().isOk)
                 .andExpect(jsonPath("$.redirectTo").isString)
                 .andReturn()
                 .response
@@ -162,6 +145,33 @@ class SessionHttpTest(
         mvc
             .perform(get("/api/v1/session").cookie(signedIn))
             .andExpect(jsonPath("$.authenticated").value(false))
+    }
+
+    private fun signIn(): Pair<Cookie, Cookie> {
+        val login =
+            mvc
+                .perform(get("/api/v1/auth/login").param("returnTo", "/me"))
+                .andExpect(status().isFound)
+                .andReturn()
+                .response
+        val anonymous = cookie(login.getHeader("Set-Cookie"))
+        val authorization = form(URI.create(requireNotNull(login.redirectedUrl)).rawQuery)
+        nonce = authorization.getValue("nonce")
+        challenge = authorization.getValue("code_challenge")
+
+        val callback =
+            mvc
+                .perform(
+                    get("/api/v1/auth/callback")
+                        .cookie(anonymous)
+                        .param("state", authorization.getValue("state"))
+                        .param("code", "mock-code"),
+                ).andExpect(status().isFound)
+                .andExpect(header().string("Location", "/me"))
+                .andReturn()
+                .response
+        val signedIn = cookie(callback.getHeader("Set-Cookie"))
+        return anonymous to signedIn
     }
 
     private fun cookie(header: String?): Cookie = Cookie("__Host-session", requireNotNull(header).substringAfter('=').substringBefore(';'))

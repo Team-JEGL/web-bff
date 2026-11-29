@@ -94,7 +94,8 @@ class SessionHttp(
 private const val MAX_RETURN_TO_LENGTH = 512
 
 internal fun validReturnTo(value: String): Boolean {
-    if (value.length > MAX_RETURN_TO_LENGTH || !value.startsWith("/") || value.contains('\\')) return false
+    val localPrefix = value.startsWith("/") && !value.startsWith("//")
+    if (value.length > MAX_RETURN_TO_LENGTH || !localPrefix || value.contains('\\')) return false
     val uri = runCatching { URI.create(value) }.getOrNull() ?: return false
     return uri.rawAuthority == null && uri.path.startsWith("/") && !uri.path.startsWith("//") && !uri.path.contains('\\')
 }
