@@ -49,7 +49,7 @@ class ProfileDownstream(
         if (patch != null) request.contentType(MediaType.parseMediaType(MERGE_PATCH)).body(patch)
         val secrets = listOfNotNull(access, authorized.refreshToken?.tokenValue)
         return try {
-            requireNotNull(request.exchange { _, response -> browserResponse(response, secrets) })
+            requireNotNull(request.exchange { _, response -> browserResponse(response, secrets, method == HttpMethod.GET) })
         } catch (_: RestClientException) {
             unavailable()
         } catch (_: JacksonException) {
@@ -62,6 +62,7 @@ class ProfileDownstream(
     private fun browserResponse(
         response: ClientHttpResponse,
         secrets: List<String>,
+        requireEtag: Boolean,
     ): ResponseEntity<ByteArray> {
         val status = response.statusCode
         if (status == HttpStatus.UNAUTHORIZED) return ResponseEntity.status(status).build()
@@ -71,7 +72,11 @@ class ProfileDownstream(
                 status.isError -> MediaType.APPLICATION_PROBLEM_JSON
                 else -> return unavailable()
             }
-        val source = parseBody(response, expectedType) ?: return unavailable()
+        val source = parseBody(response, expectedType)
+        val needsEtag = requireEtag && status == HttpStatus.OK
+        if (source == null || (needsEtag && response.headers.getFirst(HttpHeaders.ETAG).isNullOrBlank())) {
+            return unavailable()
+        }
         return sanitizedResponse(response, source, secrets, expectedType)
     }
 

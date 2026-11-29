@@ -67,15 +67,32 @@ class ProfileHttp(
         val method = if (patch == null) HttpMethod.GET else HttpMethod.PATCH
         val ifMatch = if (patch == null) emptyList() else request.getHeaders(HttpHeaders.IF_MATCH).toList()
         val result =
-            withAccessToken(stored, { rotate(it, authentication, request, response) }) {
-                downstream.exchange(method, ifMatch, patch, it)
+            try {
+                withAccessToken(stored, { rotate(it, authentication, request, response) }) {
+                    downstream.exchange(method, ifMatch, patch, it)
+                }
+            } catch (_: ProfileRefreshUnavailable) {
+                ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build()
             }
-        if (result == null || result.statusCode == HttpStatus.UNAUTHORIZED) return sessionRequired(request, response)
-        if (result.statusCode == HttpStatus.SERVICE_UNAVAILABLE && result.body == null) {
-            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
-            return null
+        return when {
+            result == null -> {
+                sessionRequired(request, response)
+            }
+
+            result.statusCode == HttpStatus.UNAUTHORIZED -> {
+                problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+                null
+            }
+
+            result.statusCode == HttpStatus.SERVICE_UNAVAILABLE && result.body == null -> {
+                problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+                null
+            }
+
+            else -> {
+                result
+            }
         }
-        return result
     }
 
     private fun withAccessToken(

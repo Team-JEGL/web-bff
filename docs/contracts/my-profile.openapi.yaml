@@ -1,0 +1,62 @@
+openapi: 3.1.0
+info:
+  title: Web BFF self-profile contract
+  version: 1.0.0
+  description: Standalone profile reads supply the ETag used for conditional profile updates.
+paths:
+  /api/v1/me/profile:
+    get:
+      operationId: bffGetMyProfile
+      summary: Read the signed-in user's profile and its current ETag
+      security:
+        - bffSession: []
+      x-downstream:
+        - service: user-service
+          operationId: getMyProfile
+      responses:
+        '200':
+          description: The user-service Profile representation
+          headers:
+            ETag:
+              description: Current entity tag for a subsequent PATCH If-Match header
+              required: true
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                x-downstream-schema: Profile
+        '401':
+          description: BFF_SESSION_REQUIRED
+          $ref: '#/components/responses/Problem'
+        '403':
+          description: User-service Problem forwarded with its original status, code and traceId
+          $ref: '#/components/responses/Problem'
+        '404':
+          description: USER_PROFILE_NOT_FOUND
+          $ref: '#/components/responses/Problem'
+        '503':
+          description: DEPENDENCY_UNAVAILABLE or a user-service 503 Problem
+          $ref: '#/components/responses/Problem'
+components:
+  securitySchemes:
+    bffSession:
+      type: apiKey
+      in: cookie
+      name: __Host-session
+  responses:
+    Problem:
+      description: RFC 9457 Problem with a BFF instance path
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status, instance, code, traceId]
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              instance: { type: string }
+              code: { type: string }
+              traceId: { type: string }

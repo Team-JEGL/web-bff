@@ -29,7 +29,7 @@ OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callbac
 ## 본인 프로필
 
 `GET /api/v1/me/profile`과 `PATCH /api/v1/me/profile`은 user-service의
-`/api/v1/profiles/me`에 연결한다. BFF 계약 초안의 별도 GET 경로 추가는 후속 계약 반영 사항이다.
+`/api/v1/profiles/me`에 연결한다. 단독 GET 계약은 `docs/contracts/my-profile.openapi.yaml`에 정의한다.
 조합 조회 `GET /api/v1/me`의 계약은 별개다.
 `BFF_SCOPES`에 조회용 `user.profile:read`와 수정용 `user.profile:write`를 등록하고,
 발급된 Access Token이 user-service용 audience를 포함하도록 OP를 구성한다.
@@ -40,7 +40,9 @@ PATCH는 `application/merge-patch+json`, 선택적인 `If-Match`, 필수 `X-CSRF
 하위 서비스 연결과 응답에는 각각 3초, 5초 제한을 적용한다. 연결·응답 실패는 503 Problem으로 반환한다.
 
 Access Token 만료 30초 전 또는 최초 하위 401에서 토큰을 1회 갱신한다.
-갱신에 실패하거나 갱신된 토큰으로도 401을 받으면 세션을 폐기한다.
+OP가 `invalid_grant`를 반환하거나 갱신한 JWT가 검증에 실패하면 세션을 폐기한다.
+전송 오류·타임아웃·OP 5xx에서는 세션을 유지하고 503 `DEPENDENCY_UNAVAILABLE`을 반환한다.
+갱신된 토큰이 하위 서비스에서 다시 거부되면 세션을 유지하고 401 `BFF_SESSION_REQUIRED`를 반환한다.
 Redis에서 같은 세션의 프로필 요청과 로그아웃을 직렬화한다. 다른 요청이 세션을 처리 중이면 503을 반환한다.
 
 `./gradlew build`는 Redis Testcontainers와 모의 OIDC 발급자 통합 테스트,

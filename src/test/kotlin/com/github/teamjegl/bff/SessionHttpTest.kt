@@ -213,6 +213,27 @@ class SessionHttpTest(
     }
 
     @Test
+    fun `profile GET forwards contract 403 and 404 Problems and requires an ETag on success`() {
+        val callback = attemptLogin().second
+        val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+        try {
+            for ((status, code) in listOf(403 to "AUTH_INSUFFICIENT_SCOPE", 404 to "USER_PROFILE_NOT_FOUND")) {
+                profileStatus = status
+                mvc
+                    .perform(get(PROFILE_PATH).cookie(signedIn))
+                    .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
+                    .expectProblem(status, code, PROFILE_PATH)
+            }
+            profileStatus = 200
+            mvc
+                .perform(get(PROFILE_PATH).cookie(signedIn))
+                .expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
+        } finally {
+            profileStatus = null
+        }
+    }
+
+    @Test
     fun `profile refreshes before expiry and stores the rotated token for logout`() {
         val callback = attemptLogin(accessLifetime = 1).second
         val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
@@ -229,7 +250,27 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `profile retries a downstream 401 once and clears the session if still unauthorized`() {
+    fun `profile rejects unsupported PATCH content type over a real HTTP connection`() {
+        val callback = attemptLogin().second
+        val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+        val request =
+            HttpRequest
+                .newBuilder(URI.create("http://127.0.0.1:$port$PROFILE_PATH"))
+                .timeout(java.time.Duration.ofSeconds(10))
+                .header("Cookie", "${signedIn.name}=${signedIn.value}")
+                .header("Origin", "https://platform.invalid")
+                .header("X-CSRF-Token", profileCsrf(signedIn))
+                .header("Content-Type", "application/json")
+                .method("PATCH", HttpRequest.BodyPublishers.ofString("""{"bio":null}"""))
+                .build()
+        HttpClient.newHttpClient().use { client ->
+            val response = client.send(request, HttpResponse.BodyHandlers.ofString())
+            assertThat(response.statusCode()).isEqualTo(415)
+        }
+    }
+
+    @Test
+    fun `profile retries a downstream 401 once and keeps the session if still unauthorized`() {
         val signedIn =
             cookie(
                 attemptLogin()
@@ -246,7 +287,7 @@ class SessionHttpTest(
                 .perform(get(PROFILE_PATH).cookie(signedIn))
                 .expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
             assertThat(rejectedProfileCalls).isEqualTo(0)
-            mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(false))
+            mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(true))
         } finally {
             rejectedProfileCalls = 0
         }
@@ -254,7 +295,7 @@ class SessionHttpTest(
 
     @Test
     fun `profile clears the session after either a rejected refresh or an invalid refreshed JWT`() {
-        for (fault in RefreshFault.entries) {
+        for (fault in listOf(RefreshFault.INVALID_GRANT, RefreshFault.WRONG_AUDIENCE)) {
             val callback = attemptLogin(accessLifetime = 1).second
             val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
             refreshFault = fault
@@ -270,6 +311,24 @@ class SessionHttpTest(
             } finally {
                 refreshFault = null
             }
+        }
+    }
+
+    @Test
+    fun `profile keeps the session during OP transport failure timeout and 5xx`() {
+        for (fault in listOf(RefreshFault.DISCONNECTED, RefreshFault.TIMEOUT, RefreshFault.SERVER_ERROR)) {
+            val callback = attemptLogin(accessLifetime = 1).second
+            val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+            refreshFault = fault
+            try {
+                mvc
+                    .perform(get(PROFILE_PATH).cookie(signedIn))
+                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
+                mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(true))
+            } finally {
+                refreshFault = null
+            }
+            mvc.perform(get(PROFILE_PATH).cookie(signedIn)).andExpect(status().isOk)
         }
     }
 
@@ -412,6 +471,9 @@ class SessionHttpTest(
     private enum class RefreshFault {
         INVALID_GRANT,
         WRONG_AUDIENCE,
+        DISCONNECTED,
+        TIMEOUT,
+        SERVER_ERROR,
     }
 
     private class ProfileStall {
@@ -450,6 +512,9 @@ class SessionHttpTest(
 
         @Volatile
         private var rejectedProfileCalls = 0
+
+        @Volatile
+        private var profileStatus: Int? = null
 
         @Volatile
         private var refreshCalls = 0
@@ -555,6 +620,24 @@ class SessionHttpTest(
         ) {
             val refresh = fields["refresh_token"]
             refreshCalls++
+            when (refreshFault) {
+                RefreshFault.DISCONNECTED -> {
+                    return exchange.close()
+                }
+
+                RefreshFault.TIMEOUT -> {
+                    Thread.sleep(6000)
+                    return exchange.close()
+                }
+
+                RefreshFault.SERVER_ERROR -> {
+                    return exchange.json("""{"error":"invalid_grant"}""", 503)
+                }
+
+                else -> {
+                    Unit
+                }
+            }
             if (refresh !in setOf("mock-refresh", "mock-rotated-refresh") ||
                 !validAssertion(fields) ||
                 refreshFault == RefreshFault.INVALID_GRANT
@@ -589,6 +672,10 @@ class SessionHttpTest(
             val bearer = headers.getFirst("Authorization")
             check(bearer != null && bearer.startsWith("Bearer ey") && exchange.requestURI.rawQuery == null)
             check(listOf("Cookie", "Origin", "X-CSRF-Token").none { headers.containsKey(it) })
+            profileStatus?.let {
+                sendProfileStatus(exchange, it)
+                return
+            }
             if (rejectedProfileCalls > 0) {
                 rejectedProfileCalls--
                 exchange.json("{}", 401)
@@ -614,6 +701,23 @@ class SessionHttpTest(
             exchange.responseHeaders.set("Authorization", bearer)
             exchange.responseHeaders.set("Set-Cookie", "upstream=hidden")
             exchange.json("""{"userId":"$SUBJECT","nickname":"player","accessToken":"${bearer.substringAfter(' ')}"}""")
+        }
+
+        private fun sendProfileStatus(
+            exchange: HttpExchange,
+            status: Int,
+        ) {
+            if (status == 200) return exchange.json("""{"userId":"$SUBJECT","nickname":"player"}""")
+            val code = if (status == 403) "AUTH_INSUFFICIENT_SCOPE" else "USER_PROFILE_NOT_FOUND"
+            val type = code.lowercase().replace('_', '-')
+            exchange.json(
+                """
+                {"type":"urn:team-jegl:problem:$type","title":"Profile unavailable","status":$status,
+                "code":"$code","traceId":"0123456789abcdef0123456789abcdef","instance":"/api/v1/profiles/me"}
+                """.trimIndent(),
+                status,
+                "application/problem+json",
+            )
         }
 
         private fun revokeRefresh(exchange: HttpExchange) {
