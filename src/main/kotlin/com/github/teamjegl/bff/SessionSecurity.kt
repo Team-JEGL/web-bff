@@ -64,7 +64,7 @@ class SessionSecurity {
                 it
                     .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
                     .permitAll()
-                    .requestMatchers("/api/v1/auth/logout")
+                    .requestMatchers(SESSION_TOKEN_REQUEST)
                     .authenticated()
                     .anyRequest()
                     .denyAll()
@@ -165,9 +165,9 @@ private class SessionBoundary(
             if (request.getSession(false)?.getAttribute(EXPIRES_AT) == null) {
                 return problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
             }
-            if (request.getHeader("X-CSRF-Token").isNullOrBlank()) {
-                return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_CSRF_INVALID")
-            }
+        }
+        if (request.method !in safeMethods && request.getHeader("X-CSRF-Token").isNullOrBlank()) {
+            return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_CSRF_INVALID")
         }
         chain.doFilter(request, response)
     }

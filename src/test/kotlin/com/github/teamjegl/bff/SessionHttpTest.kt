@@ -27,6 +27,7 @@ import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
@@ -45,6 +46,9 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
 import java.util.Date
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -169,6 +173,123 @@ class SessionHttpTest(
     }
 
     @Test
+    fun `profile reads and patches use the server token and pass entity tags`() {
+        val signedIn =
+            cookie(
+                attemptLogin()
+                    .second
+                    .andReturn()
+                    .response
+                    .getHeader("Set-Cookie"),
+            )
+        val csrf = profileCsrf(signedIn)
+        mvc
+            .perform(get(PROFILE_PATH).cookie(signedIn).header("Authorization", "Bearer browser").param("userId", "ignored"))
+            .andExpect(status().isOk)
+            .andExpect(header().string("ETag", "\"profile-1\""))
+            .andExpect(header().string("Cache-Control", "no-store"))
+            .andExpect(header().doesNotExist("Authorization"))
+            .andExpect(header().doesNotExist("Set-Cookie"))
+            .andExpect(jsonPath("$.accessToken").doesNotExist())
+
+        val change =
+            patch(PROFILE_PATH)
+                .cookie(signedIn)
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("If-Match", "\"profile-1\"")
+                .contentType("application/merge-patch+json")
+                .content("""{"bio":null}""")
+                .param("_csrf", csrf)
+        mvc.perform(change).expectProblem(403, "BFF_CSRF_INVALID", PROFILE_PATH)
+        mvc
+            .perform(change.header("X-CSRF-Token", csrf))
+            .andExpect(status().isOk)
+            .andExpect(header().string("ETag", "\"profile-1\""))
+        val conflict = mvc.perform(change.header("If-Match", "\"old\""))
+        conflict
+            .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
+            .expectProblem(412, "PRECONDITION_FAILED", PROFILE_PATH)
+        mvc.perform(get(PROFILE_PATH)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+    }
+
+    @Test
+    fun `profile refreshes before expiry and stores the rotated token for logout`() {
+        val callback = attemptLogin(accessLifetime = 1).second
+        val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+        mvc.perform(get(PROFILE_PATH).cookie(signedIn)).andExpect(status().isOk)
+        val csrf = profileCsrf(signedIn)
+        mvc
+            .perform(
+                post("/api/v1/auth/logout")
+                    .cookie(signedIn)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("X-CSRF-Token", csrf),
+            ).andExpect(status().isOk)
+        assertThat(revoked).isEqualTo("mock-rotated-refresh")
+    }
+
+    @Test
+    fun `profile retries a downstream 401 once and clears the session if still unauthorized`() {
+        val signedIn =
+            cookie(
+                attemptLogin()
+                    .second
+                    .andReturn()
+                    .response
+                    .getHeader("Set-Cookie"),
+            )
+        try {
+            rejectedProfileCalls = 1
+            mvc.perform(get(PROFILE_PATH).cookie(signedIn)).andExpect(status().isOk)
+            rejectedProfileCalls = 2
+            mvc
+                .perform(get(PROFILE_PATH).cookie(signedIn))
+                .expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+            assertThat(rejectedProfileCalls).isEqualTo(0)
+            mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(false))
+        } finally {
+            rejectedProfileCalls = 0
+        }
+    }
+
+    private fun profileCsrf(signedIn: Cookie): String {
+        val session =
+            mvc
+                .perform(get("/api/v1/session").cookie(signedIn))
+                .andReturn()
+                .response.contentAsString
+        return Regex("""csrfToken"\s*:\s*"([^"]+)"""").find(session)!!.groupValues[1]
+    }
+
+    @Test
+    fun `profile bounds a stalled downstream response and excludes overlapping requests`() {
+        val signedIn =
+            cookie(
+                attemptLogin()
+                    .second
+                    .andReturn()
+                    .response
+                    .getHeader("Set-Cookie"),
+            )
+        val stall = ProfileStall()
+        stalledProfile = stall
+        try {
+            Executors.newSingleThreadExecutor().use { executor ->
+                val first = executor.submit<ResultActions> { mvc.perform(get(PROFILE_PATH).cookie(signedIn)) }
+                assertThat(stall.entered.await(3, TimeUnit.SECONDS)).isTrue()
+                mvc
+                    .perform(get(PROFILE_PATH).cookie(signedIn))
+                    .expectProblem(503, "SERVICE_UNAVAILABLE", PROFILE_PATH)
+                first.get(7, TimeUnit.SECONDS).expectProblem(503, "SERVICE_UNAVAILABLE", PROFILE_PATH)
+            }
+        } finally {
+            stalledProfile = null
+            stall.release.countDown()
+        }
+        mvc.perform(get(PROFILE_PATH).cookie(signedIn)).andExpect(status().isOk)
+    }
+
+    @Test
     fun `callback accepts the expected audience as a string or in a multi-audience array`() {
         for (audience in listOf("auth-service", listOf("other-service", "auth-service"))) {
             val (_, callback) = attemptLogin(audience)
@@ -236,6 +357,7 @@ class SessionHttpTest(
     private fun attemptLogin(
         audience: Any = listOf("auth-service"),
         idTokenFault: IdTokenFault? = null,
+        accessLifetime: Int = 900,
     ): Pair<Cookie, ResultActions> {
         val login =
             mvc
@@ -249,6 +371,7 @@ class SessionHttpTest(
         challenge = authorization.getValue("code_challenge")
         accessAudience = audience
         fault = idTokenFault
+        accessExpiresIn = accessLifetime
 
         val callback =
             mvc
@@ -265,6 +388,11 @@ class SessionHttpTest(
 
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
 
+    private class ProfileStall {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+    }
+
     private enum class IdTokenFault {
         NONCE,
         AUDIENCE,
@@ -273,6 +401,7 @@ class SessionHttpTest(
     }
 
     companion object {
+        private const val PROFILE_PATH = "/api/v1/me/profile"
         private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
 
         @Volatile
@@ -289,6 +418,15 @@ class SessionHttpTest(
 
         @Volatile
         private var revoked: String? = null
+
+        @Volatile
+        private var accessExpiresIn = 900
+
+        @Volatile
+        private var rejectedProfileCalls = 0
+
+        @Volatile
+        private var stalledProfile: ProfileStall? = null
 
         private val signingKey = RSAKeyGenerator(2048).keyID("issuer").generate()
         private val untrustedKey = RSAKeyGenerator(2048).keyID(signingKey.keyID).generate()
@@ -326,6 +464,7 @@ class SessionHttpTest(
             server.createContext("/jwks") { it.json(JWKSet(signingKey.toPublicJWK()).toString()) }
             server.createContext("/token", ::exchangeCode)
             server.createContext("/revoke", ::revokeRefresh)
+            server.createContext("/api/v1/profiles/me", ::profile)
             server.start()
         }
 
@@ -345,6 +484,10 @@ class SessionHttpTest(
 
         private fun exchangeCode(exchange: HttpExchange) {
             val fields = form(exchange.requestBody.bufferedReader().use { it.readText() })
+            if (fields["grant_type"] == "refresh_token") {
+                exchangeRefresh(exchange, fields)
+                return
+            }
             val verifier = fields.getValue("code_verifier")
             val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray())
             val pkce = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
@@ -368,10 +511,72 @@ class SessionHttpTest(
                   "id_token": "$id",
                   "scope": "openid auth.account:read",
                   "token_type": "Bearer",
-                  "expires_in": 900
+                  "expires_in": $accessExpiresIn
                 }
                 """.trimIndent(),
             )
+        }
+
+        private fun exchangeRefresh(
+            exchange: HttpExchange,
+            fields: Map<String, String>,
+        ) {
+            val refresh = fields["refresh_token"]
+            if (refresh == null || !refresh.startsWith("mock-") || !validAssertion(fields)) {
+                exchange.json("""{"error":"invalid_grant"}""", 400)
+                return
+            }
+            val access =
+                token(accessAudience) {
+                    claim("client_id", "web-bff")
+                    claim("roles", listOf("USER"))
+                    claim("amr", listOf("pwd", "mfa"))
+                    claim("sid", "mock-sid")
+                }
+            val nextRefresh = if (refresh == "mock-refresh") "mock-rotated-refresh" else "mock-next-refresh"
+            exchange.json(
+                """
+                {"access_token":"$access","refresh_token":"$nextRefresh","token_type":"Bearer","expires_in":900}
+                """.trimIndent(),
+            )
+        }
+
+        private fun profile(exchange: HttpExchange) {
+            stalledProfile?.let {
+                it.entered.countDown()
+                it.release.await(8, TimeUnit.SECONDS)
+                exchange.close()
+                return
+            }
+            val headers = exchange.requestHeaders
+            val bearer = headers.getFirst("Authorization")
+            check(bearer != null && bearer.startsWith("Bearer ey") && exchange.requestURI.rawQuery == null)
+            check(listOf("Cookie", "Origin", "X-CSRF-Token").none { headers.containsKey(it) })
+            if (rejectedProfileCalls > 0) {
+                rejectedProfileCalls--
+                exchange.json("{}", 401)
+                return
+            }
+            if (exchange.requestMethod == "PATCH") {
+                val body = exchange.requestBody.bufferedReader().use { it.readText() }
+                check(body == """{"bio":null}""" && headers.getFirst("Content-Type") == "application/merge-patch+json")
+                if (headers["If-Match"].orEmpty().contains("\"old\"")) {
+                    exchange.json(
+                        """
+                        {"type":"urn:team-jegl:problem:precondition-failed","title":"Precondition Failed","status":412,
+                        "code":"PRECONDITION_FAILED","traceId":"0123456789abcdef0123456789abcdef","instance":"/api/v1/profiles/me"}
+                        """.trimIndent(),
+                        412,
+                        "application/problem+json",
+                    )
+                    return
+                }
+                check(headers.getFirst("If-Match") == "\"profile-1\"")
+            }
+            exchange.responseHeaders.set("ETag", "\"profile-1\"")
+            exchange.responseHeaders.set("Authorization", bearer)
+            exchange.responseHeaders.set("Set-Cookie", "upstream=hidden")
+            exchange.json("""{"userId":"$SUBJECT","nickname":"player","accessToken":"${bearer.substringAfter(' ')}"}""")
         }
 
         private fun revokeRefresh(exchange: HttpExchange) {
@@ -419,9 +624,10 @@ class SessionHttpTest(
         private fun HttpExchange.json(
             body: String,
             status: Int = 200,
+            mediaType: String = "application/json",
         ) {
             val bytes = body.toByteArray()
-            responseHeaders.set("Content-Type", "application/json")
+            responseHeaders.set("Content-Type", mediaType)
             sendResponseHeaders(status, bytes.size.toLong())
             responseBody.use { it.write(bytes) }
         }
@@ -433,6 +639,7 @@ class SessionHttpTest(
                 "spring.data.redis.host" to { redis.host },
                 "spring.data.redis.port" to { redis.firstMappedPort },
                 "bff.issuer" to { issuer },
+                "bff.user-service-base-url" to { issuer },
                 "bff.signing-jwk" to { keyFile.toString() },
                 "bff.browser-origin" to { "https://platform.invalid" },
                 "bff.session-lifetime" to { "8h" },
