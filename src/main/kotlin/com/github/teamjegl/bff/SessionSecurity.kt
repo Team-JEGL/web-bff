@@ -1,0 +1,148 @@
+package com.github.teamjegl.bff
+
+import jakarta.servlet.FilterChain
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.servlet.http.HttpServletResponse
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
+import org.springframework.http.HttpStatus
+import org.springframework.security.config.annotation.web.builders.HttpSecurity
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
+import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken
+import org.springframework.security.oauth2.client.endpoint.RestClientAuthorizationCodeTokenResponseClient
+import org.springframework.security.oauth2.client.oidc.userinfo.OidcUserService
+import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository
+import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizationRequestRepository
+import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizedClientRepository
+import org.springframework.security.web.SecurityFilterChain
+import org.springframework.security.web.context.SecurityContextHolderFilter
+import org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository
+import org.springframework.security.web.csrf.XorCsrfTokenRequestAttributeHandler
+import org.springframework.session.web.http.DefaultCookieSerializer
+import org.springframework.web.filter.OncePerRequestFilter
+import java.time.Instant
+
+internal const val RETURN_TO = "bff.returnTo"
+internal const val EXPIRES_AT = "bff.expiresAt"
+internal const val LOGIN_FAILED = "/login?error=BFF_LOGIN_FAILED"
+
+@Configuration(proxyBeanMethods = false)
+class SessionSecurity {
+    @Bean
+    fun cookieSerializer() =
+        DefaultCookieSerializer().apply {
+            setCookieName("__Host-session")
+            setCookiePath("/")
+            setUseHttpOnlyCookie(true)
+            setUseSecureCookie(true)
+            setSameSite("Lax")
+        }
+
+    @Bean
+    fun authorizationRequests() = HttpSessionOAuth2AuthorizationRequestRepository()
+
+    @Bean
+    fun authorizedClients() = HttpSessionOAuth2AuthorizedClientRepository()
+
+    @Bean
+    @Suppress("LongParameterList")
+    fun security(
+        http: HttpSecurity,
+        policy: BffPolicy,
+        clients: InMemoryClientRegistrationRepository,
+        authorizationRequests: HttpSessionOAuth2AuthorizationRequestRepository,
+        authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
+        codeExchange: RestClientAuthorizationCodeTokenResponseClient,
+        userTokens: UserTokens,
+    ): SecurityFilterChain {
+        val csrf = HttpSessionCsrfTokenRepository().apply { setHeaderName("X-CSRF-Token") }
+        return http
+            .addFilterBefore(SessionBoundary(policy), SecurityContextHolderFilter::class.java)
+            .authorizeHttpRequests {
+                it
+                    .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
+                    .permitAll()
+                    .requestMatchers("/api/v1/auth/logout")
+                    .authenticated()
+                    .anyRequest()
+                    .denyAll()
+            }.requestCache { it.disable() }
+            .cors { it.disable() }
+            .logout { it.disable() }
+            .sessionManagement { it.sessionFixation { fixation -> fixation.changeSessionId() } }
+            .csrf {
+                it.csrfTokenRepository(csrf).csrfTokenRequestHandler(XorCsrfTokenRequestAttributeHandler())
+            }.exceptionHandling {
+                it.authenticationEntryPoint { request, response, _ ->
+                    problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+                }
+                it.accessDeniedHandler { request, response, failure ->
+                    val status = HttpStatus.FORBIDDEN
+                    val code =
+                        if (failure is org.springframework.security.web.csrf.CsrfException) {
+                            "BFF_CSRF_INVALID"
+                        } else {
+                            "BFF_FORBIDDEN"
+                        }
+                    problem(request, response, status, code)
+                }
+            }.oauth2Login { login ->
+                login
+                    .loginPage("/api/v1/auth/login")
+                    .clientRegistrationRepository(clients)
+                    .authorizedClientRepository(authorizedClients)
+                    .authorizationEndpoint { it.authorizationRequestRepository(authorizationRequests) }
+                    .redirectionEndpoint { it.baseUri("/api/v1/auth/callback") }
+                    .tokenEndpoint { it.accessTokenResponseClient(codeExchange) }
+                    .userInfoEndpoint {
+                        val delegate = OidcUserService().apply { setRetrieveUserInfo { false } }
+                        it.oidcUserService { grant ->
+                            delegate.loadUser(grant).also { user ->
+                                userTokens.validate(grant.accessToken.tokenValue, user.subject)
+                            }
+                        }
+                    }.successHandler { request, response, authentication ->
+                        val oauth = authentication as OAuth2AuthenticationToken
+                        val client =
+                            authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
+                                oauth.authorizedClientRegistrationId,
+                                oauth,
+                                request,
+                            )
+                        val session = request.getSession()
+                        val target = session.getAttribute(RETURN_TO) as? String ?: "/"
+                        session.removeAttribute(RETURN_TO)
+                        session.setAttribute(SESSION_USER, userTokens.sessionUser(requireNotNull(client).accessToken.tokenValue))
+                        session.setAttribute(EXPIRES_AT, Instant.now().plus(policy.sessionLifetime))
+                        redirect(response, target)
+                    }.failureHandler { _, response, _ -> redirect(response, LOGIN_FAILED) }
+            }.build()
+    }
+}
+
+private class SessionBoundary(
+    private val policy: BffPolicy,
+) : OncePerRequestFilter() {
+    override fun doFilterInternal(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        chain: FilterChain,
+    ) {
+        response.setHeader("Cache-Control", "no-store")
+        val session = request.getSession(false)
+        val expiresAt = session?.getAttribute(EXPIRES_AT) as? Instant
+        if (expiresAt != null && !expiresAt.isAfter(Instant.now())) {
+            session.invalidate()
+        }
+        if (request.servletPath == "/api/v1/auth/logout" || request.requestURI == "/api/v1/auth/logout") {
+            val origin = request.getHeader("Origin")
+            val allowed = origin?.let { it == policy.browserOrigin.toString() } ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
+            when {
+                !allowed -> return problem(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
+                request.getSession(false)?.getAttribute(EXPIRES_AT) == null ->
+                    return problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+            }
+        }
+        chain.doFilter(request, response)
+    }
+}

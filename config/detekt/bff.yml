@@ -1,0 +1,13 @@
+style:
+  MaxLineLength:
+    maxLineLength: 140
+  MagicNumber:
+    ignoreNumbers: ['-1', '0', '1', '2', '3', '4', '5', '8', '10', '12', '15', '16', '30', '32', '43', '60', '64', '100', '128', '140', '202', '204', '254', '400', '401', '200', '2048', '4096']
+  ReturnCount:
+    max: 4
+performance:
+  SpreadOperator:
+    active: true
+complexity:
+  TooManyFunctions:
+    excludes: ['**/test/**']
