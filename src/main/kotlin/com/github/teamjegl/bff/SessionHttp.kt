@@ -44,7 +44,10 @@ class SessionHttp(
         }
 
     @GetMapping("/api/v1/session")
-    fun session(request: HttpServletRequest, csrf: CsrfToken): SessionState {
+    fun session(
+        request: HttpServletRequest,
+        csrf: CsrfToken,
+    ): SessionState {
         val token = csrf.token
         val session = request.getSession()
         val user = session.getAttribute(SESSION_USER) as? SessionUser
@@ -88,18 +91,28 @@ class SessionHttp(
     }
 }
 
+private const val MAX_RETURN_TO_LENGTH = 512
+
 internal fun validReturnTo(value: String): Boolean {
-    if (value.length > 512 || !value.startsWith("/") || value.startsWith("//") || value.contains('\\')) return false
+    if (value.length > MAX_RETURN_TO_LENGTH || !value.startsWith("/") || value.contains('\\')) return false
     val uri = runCatching { URI.create(value) }.getOrNull() ?: return false
     return uri.rawAuthority == null && uri.path.startsWith("/") && !uri.path.startsWith("//") && !uri.path.contains('\\')
 }
 
-internal fun redirect(response: HttpServletResponse, location: String) {
+internal fun redirect(
+    response: HttpServletResponse,
+    location: String,
+) {
     response.status = HttpStatus.FOUND.value()
     response.setHeader("Location", location)
 }
 
-internal fun problem(request: HttpServletRequest, response: HttpServletResponse, status: HttpStatus, code: String) {
+internal fun problem(
+    request: HttpServletRequest,
+    response: HttpServletResponse,
+    status: HttpStatus,
+    code: String,
+) {
     response.status = status.value()
     response.contentType = "application/problem+json"
     val instance = URI.create(request.requestURI).rawPath

@@ -8,6 +8,7 @@ import org.springframework.boot.runApplication
 @ConfigurationPropertiesScan
 class BffApplication
 
+@Suppress("SpreadOperator")
 fun main(args: Array<String>) {
     runApplication<BffApplication>(*args)
 }

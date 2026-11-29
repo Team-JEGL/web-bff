@@ -60,6 +60,8 @@ class IssuerLogout(
         }
     }
 
-    private fun endpoint(registration: ClientRegistration, name: String): URI =
-        URI.create(requireNotNull(registration.providerDetails.configurationMetadata[name]) as String)
+    private fun endpoint(
+        registration: ClientRegistration,
+        name: String,
+    ): URI = URI.create(requireNotNull(registration.providerDetails.configurationMetadata[name]) as String)
 }

@@ -102,21 +102,39 @@ class SessionSecurity {
                             }
                         }
                     }.successHandler { request, response, authentication ->
-                        val oauth = authentication as OAuth2AuthenticationToken
-                        val client =
-                            authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
-                                oauth.authorizedClientRegistrationId,
-                                oauth,
-                                request,
-                            )
-                        val session = request.getSession()
-                        val target = session.getAttribute(RETURN_TO) as? String ?: "/"
-                        session.removeAttribute(RETURN_TO)
-                        session.setAttribute(SESSION_USER, userTokens.sessionUser(requireNotNull(client).accessToken.tokenValue))
-                        session.setAttribute(EXPIRES_AT, Instant.now().plus(policy.sessionLifetime))
-                        redirect(response, target)
+                        completeLogin(
+                            request,
+                            response,
+                            authentication as OAuth2AuthenticationToken,
+                            authorizedClients,
+                            userTokens,
+                            policy,
+                        )
                     }.failureHandler { _, response, _ -> redirect(response, LOGIN_FAILED) }
             }.build()
+    }
+
+    @Suppress("LongParameterList")
+    private fun completeLogin(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        oauth: OAuth2AuthenticationToken,
+        authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
+        userTokens: UserTokens,
+        policy: BffPolicy,
+    ) {
+        val client =
+            authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
+                oauth.authorizedClientRegistrationId,
+                oauth,
+                request,
+            )
+        val session = request.getSession()
+        val target = session.getAttribute(RETURN_TO) as? String ?: "/"
+        session.removeAttribute(RETURN_TO)
+        session.setAttribute(SESSION_USER, userTokens.sessionUser(requireNotNull(client).accessToken.tokenValue))
+        session.setAttribute(EXPIRES_AT, Instant.now().plus(policy.sessionLifetime))
+        redirect(response, target)
     }
 }
 
@@ -137,10 +155,9 @@ private class SessionBoundary(
         if (request.servletPath == "/api/v1/auth/logout" || request.requestURI == "/api/v1/auth/logout") {
             val origin = request.getHeader("Origin")
             val allowed = origin?.let { it == policy.browserOrigin.toString() } ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
-            when {
-                !allowed -> return problem(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
-                request.getSession(false)?.getAttribute(EXPIRES_AT) == null ->
-                    return problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+            if (!allowed) return problem(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
+            if (request.getSession(false)?.getAttribute(EXPIRES_AT) == null) {
+                return problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
             }
         }
         chain.doFilter(request, response)

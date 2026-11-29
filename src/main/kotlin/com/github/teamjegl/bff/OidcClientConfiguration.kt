@@ -38,7 +38,7 @@ data class BffPolicy(
 ) {
     init {
         require(issuer.host != null && issuer.rawUserInfo == null && issuer.rawQuery == null && issuer.rawFragment == null)
-        require(issuer.scheme == "https" || issuer.scheme == "http" && issuer.host == "127.0.0.1")
+        require(issuer.scheme == "https" || (issuer.scheme == "http" && issuer.host == "127.0.0.1"))
         require(!issuer.toString().endsWith("/"))
         require(browserOrigin.scheme == "https" && browserOrigin.host != null && browserOrigin.rawUserInfo == null)
         require(browserOrigin.rawPath.isEmpty() && browserOrigin.rawQuery == null && browserOrigin.rawFragment == null)
@@ -74,7 +74,8 @@ class OidcClientConfiguration {
     @Bean
     fun codeExchange(clientKey: Function<ClientRegistration, JWK>): RestClientAuthorizationCodeTokenResponseClient =
         RestClientAuthorizationCodeTokenResponseClient().apply {
-            addParametersConverter(NimbusJwtClientAuthenticationParametersConverter<OAuth2AuthorizationCodeGrantRequest>(clientKey))
+            val assertion = NimbusJwtClientAuthenticationParametersConverter<OAuth2AuthorizationCodeGrantRequest>(clientKey)
+            addParametersConverter { requireNotNull(assertion.convert(it)) }
             setRestClient(
                 RestClient
                     .builder()
