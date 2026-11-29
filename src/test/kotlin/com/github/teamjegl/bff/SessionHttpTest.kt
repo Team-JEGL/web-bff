@@ -2,6 +2,8 @@ package com.github.teamjegl.bff
 
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
+import com.nimbusds.jose.JWSObject
+import com.nimbusds.jose.Payload
 import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.crypto.RSASSAVerifier
 import com.nimbusds.jose.jwk.JWKSet
@@ -20,6 +22,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
@@ -103,7 +106,15 @@ class SessionHttpTest(
 
     @Test
     fun `callback rotates the session and logout validates CSRF before revoking the refresh token`() {
-        val (anonymous, signedIn) = signIn()
+        val (anonymous, callback) = attemptLogin()
+        val signedIn =
+            cookie(
+                callback
+                    .andExpect(header().string("Location", "/me"))
+                    .andReturn()
+                    .response
+                    .getHeader("Set-Cookie"),
+            )
         assertThat(signedIn.value).isNotEqualTo(anonymous.value)
 
         mvc
@@ -122,11 +133,7 @@ class SessionHttpTest(
         val csrf = Regex(""""csrfToken"\s*:\s*"([^"]+)"""").find(session)!!.groupValues[1]
         assertThat(session).doesNotContain("mock-refresh", "accessToken", "idToken")
 
-        mvc
-            .perform(post("/api/v1/auth/logout").cookie(signedIn).header("Origin", "https://platform.invalid"))
-            .andExpect(status().isForbidden)
-            .andExpect(jsonPath("$.code").value("BFF_CSRF_INVALID"))
-
+        assertInvalidCsrf(signedIn, csrf)
         val logout =
             mvc
                 .perform(
@@ -147,7 +154,38 @@ class SessionHttpTest(
             .andExpect(jsonPath("$.authenticated").value(false))
     }
 
-    private fun signIn(): Pair<Cookie, Cookie> {
+    @Test
+    fun `callback rejects a string audience even when it is signed by the issuer`() {
+        val (_, callback) = attemptLogin("auth-service")
+        callback.andExpect(header().string("Location", "/login?error=BFF_LOGIN_FAILED"))
+    }
+
+    private fun assertInvalidCsrf(
+        signedIn: Cookie,
+        csrf: String,
+    ) {
+        for (headerValue in listOf("", "wrong-token")) {
+            mvc
+                .perform(
+                    post("/api/v1/auth/logout")
+                        .cookie(signedIn)
+                        .header("Origin", "https://platform.invalid")
+                        .header("X-CSRF-Token", headerValue)
+                        .param("_csrf", csrf),
+                ).andExpect(status().isForbidden)
+                .andExpect(jsonPath("$.code").value("BFF_CSRF_INVALID"))
+        }
+        mvc
+            .perform(
+                post("/api/v1/auth/logout")
+                    .cookie(signedIn)
+                    .header("Origin", "https://platform.invalid")
+                    .param("_csrf", csrf),
+            ).andExpect(status().isForbidden)
+            .andExpect(jsonPath("$.code").value("BFF_CSRF_INVALID"))
+    }
+
+    private fun attemptLogin(audience: Any = listOf("auth-service")): Pair<Cookie, ResultActions> {
         val login =
             mvc
                 .perform(get("/api/v1/auth/login").param("returnTo", "/me"))
@@ -158,6 +196,7 @@ class SessionHttpTest(
         val authorization = form(URI.create(requireNotNull(login.redirectedUrl)).rawQuery)
         nonce = authorization.getValue("nonce")
         challenge = authorization.getValue("code_challenge")
+        accessAudience = audience
 
         val callback =
             mvc
@@ -167,11 +206,7 @@ class SessionHttpTest(
                         .param("state", authorization.getValue("state"))
                         .param("code", "mock-code"),
                 ).andExpect(status().isFound)
-                .andExpect(header().string("Location", "/me"))
-                .andReturn()
-                .response
-        val signedIn = cookie(callback.getHeader("Set-Cookie"))
-        return anonymous to signedIn
+        return anonymous to callback
     }
 
     private fun cookie(header: String?): Cookie = Cookie("__Host-session", requireNotNull(header).substringAfter('=').substringBefore(';'))
@@ -186,6 +221,9 @@ class SessionHttpTest(
 
         @Volatile
         private lateinit var challenge: String
+
+        @Volatile
+        private lateinit var accessAudience: Any
 
         @Volatile
         private var revoked: String? = null
@@ -253,7 +291,7 @@ class SessionHttpTest(
             }
             val id = token(listOf("web-bff")) { claim("nonce", nonce) }
             val access =
-                token(listOf("auth-service", "user-service")) {
+                token(accessAudience) {
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
@@ -280,7 +318,7 @@ class SessionHttpTest(
         }
 
         private fun token(
-            audience: List<String>,
+            audience: Any,
             claims: JWTClaimsSet.Builder.() -> Unit,
         ): String {
             val now = Instant.now()
@@ -289,14 +327,17 @@ class SessionHttpTest(
                     .Builder()
                     .issuer(issuer)
                     .subject(SUBJECT)
-                    .audience(audience)
                     .issueTime(Date.from(now))
                     .expirationTime(Date.from(now.plusSeconds(900)))
                     .apply(claims)
                     .build()
-            return SignedJWT(JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signingKey.keyID).build(), payload)
-                .apply { sign(RSASSASigner(signingKey)) }
-                .serialize()
+            val signed =
+                JWSObject(
+                    JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signingKey.keyID).build(),
+                    Payload(payload.toJSONObject() + ("aud" to audience)),
+                )
+            signed.sign(RSASSASigner(signingKey))
+            return signed.serialize()
         }
 
         private fun HttpExchange.json(

@@ -47,8 +47,8 @@ class UserTokens(
             }
         val userId = subject?.let { runCatching { UUID.fromString(it) }.getOrNull() }
         val validSubject = userId?.version() == USER_ID_VERSION && userId.toString() == subject && jwt.subject == subject
-        val claims = SignedJWT.parse(token).jwtClaimsSet
-        val hasAudience = claims.getClaim("aud") is List<*> && claims.audience.isNotEmpty()
+        val audience = SignedJWT.parse(token).payload.toJSONObject()["aud"] as? List<*>
+        val hasAudience = !audience.isNullOrEmpty() && audience.all { it is String && it.isNotBlank() }
         if (!validSubject || !hasAudience || !validUserClaims(jwt)) {
             throw OAuth2AuthenticationException("invalid_token")
         }

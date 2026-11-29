@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
@@ -152,12 +153,16 @@ private class SessionBoundary(
         if (expiresAt != null && !expiresAt.isAfter(Instant.now())) {
             session.invalidate()
         }
-        if (request.servletPath == "/api/v1/auth/logout" || request.requestURI == "/api/v1/auth/logout") {
+        val logoutPath = request.servletPath == "/api/v1/auth/logout" || request.requestURI == "/api/v1/auth/logout"
+        if (logoutPath && request.method == HttpMethod.POST.name()) {
             val origin = request.getHeader("Origin")
             val allowed = origin?.let { it == policy.browserOrigin.toString() } ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
             if (!allowed) return problem(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
             if (request.getSession(false)?.getAttribute(EXPIRES_AT) == null) {
                 return problem(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+            }
+            if (request.getHeader("X-CSRF-Token").isNullOrBlank()) {
+                return problem(request, response, HttpStatus.FORBIDDEN, "BFF_CSRF_INVALID")
             }
         }
         chain.doFilter(request, response)
