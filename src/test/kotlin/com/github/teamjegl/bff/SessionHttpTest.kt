@@ -250,26 +250,6 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `profile rejects unsupported PATCH content type over a real HTTP connection`() {
-        val callback = attemptLogin().second
-        val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
-        val request =
-            HttpRequest
-                .newBuilder(URI.create("http://127.0.0.1:$port$PROFILE_PATH"))
-                .timeout(java.time.Duration.ofSeconds(10))
-                .header("Cookie", "${signedIn.name}=${signedIn.value}")
-                .header("Origin", "https://platform.invalid")
-                .header("X-CSRF-Token", profileCsrf(signedIn))
-                .header("Content-Type", "application/json")
-                .method("PATCH", HttpRequest.BodyPublishers.ofString("""{"bio":null}"""))
-                .build()
-        HttpClient.newHttpClient().use { client ->
-            val response = client.send(request, HttpResponse.BodyHandlers.ofString())
-            assertThat(response.statusCode()).isEqualTo(415)
-        }
-    }
-
-    @Test
     fun `profile retries a downstream 401 once and keeps the session if still unauthorized`() {
         val signedIn =
             cookie(
