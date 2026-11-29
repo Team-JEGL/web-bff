@@ -61,7 +61,7 @@ class ProfileSessionLock(
                 false
             }
         if (!acquired) {
-            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE")
+            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
             return
         }
         try {

@@ -252,6 +252,27 @@ class SessionHttpTest(
         }
     }
 
+    @Test
+    fun `profile clears the session after either a rejected refresh or an invalid refreshed JWT`() {
+        for (fault in RefreshFault.entries) {
+            val callback = attemptLogin(accessLifetime = 1).second
+            val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+            refreshFault = fault
+            val calls = refreshCalls
+            try {
+                repeat(2) {
+                    mvc
+                        .perform(get(PROFILE_PATH).cookie(signedIn))
+                        .expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+                }
+                assertThat(refreshCalls).isEqualTo(calls + 1)
+                mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(false))
+            } finally {
+                refreshFault = null
+            }
+        }
+    }
+
     private fun profileCsrf(signedIn: Cookie): String {
         val session =
             mvc
@@ -279,8 +300,8 @@ class SessionHttpTest(
                 assertThat(stall.entered.await(3, TimeUnit.SECONDS)).isTrue()
                 mvc
                     .perform(get(PROFILE_PATH).cookie(signedIn))
-                    .expectProblem(503, "SERVICE_UNAVAILABLE", PROFILE_PATH)
-                first.get(7, TimeUnit.SECONDS).expectProblem(503, "SERVICE_UNAVAILABLE", PROFILE_PATH)
+                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
+                first.get(7, TimeUnit.SECONDS).expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
             }
         } finally {
             stalledProfile = null
@@ -388,6 +409,11 @@ class SessionHttpTest(
 
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
 
+    private enum class RefreshFault {
+        INVALID_GRANT,
+        WRONG_AUDIENCE,
+    }
+
     private class ProfileStall {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -424,6 +450,12 @@ class SessionHttpTest(
 
         @Volatile
         private var rejectedProfileCalls = 0
+
+        @Volatile
+        private var refreshCalls = 0
+
+        @Volatile
+        private var refreshFault: RefreshFault? = null
 
         @Volatile
         private var stalledProfile: ProfileStall? = null
@@ -522,12 +554,17 @@ class SessionHttpTest(
             fields: Map<String, String>,
         ) {
             val refresh = fields["refresh_token"]
-            if (refresh == null || !refresh.startsWith("mock-") || !validAssertion(fields)) {
+            refreshCalls++
+            if (refresh !in setOf("mock-refresh", "mock-rotated-refresh") ||
+                !validAssertion(fields) ||
+                refreshFault == RefreshFault.INVALID_GRANT
+            ) {
                 exchange.json("""{"error":"invalid_grant"}""", 400)
                 return
             }
+            val audience = if (refreshFault == RefreshFault.WRONG_AUDIENCE) listOf("another-service") else accessAudience
             val access =
-                token(accessAudience) {
+                token(audience) {
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))

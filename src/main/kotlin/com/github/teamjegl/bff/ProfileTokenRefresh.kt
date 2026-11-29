@@ -7,6 +7,7 @@ import org.springframework.security.oauth2.client.endpoint.OAuth2RefreshTokenGra
 import org.springframework.security.oauth2.client.endpoint.RestClientRefreshTokenTokenResponseClient
 import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorHandler
 import org.springframework.security.oauth2.client.registration.ClientRegistration
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2AuthorizationException
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter
 import org.springframework.stereotype.Component
@@ -53,6 +54,8 @@ class ProfileTokenRefresh(
             } else {
                 OAuth2AuthorizedClient(client.clientRegistration, client.principalName, result.accessToken, rotated)
             }
+        } catch (_: OAuth2AuthenticationException) {
+            null
         } catch (_: OAuth2AuthorizationException) {
             null
         } catch (_: RestClientException) {

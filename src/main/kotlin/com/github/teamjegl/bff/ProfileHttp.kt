@@ -72,7 +72,7 @@ class ProfileHttp(
             }
         if (result == null || result.statusCode == HttpStatus.UNAUTHORIZED) return sessionRequired(request, response)
         if (result.statusCode == HttpStatus.SERVICE_UNAVAILABLE && result.body == null) {
-            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE")
+            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
             return null
         }
         return result
