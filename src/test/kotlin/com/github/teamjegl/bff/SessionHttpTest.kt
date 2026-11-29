@@ -239,19 +239,14 @@ class SessionHttpTest(
             return assertion.jwtClaimsSet.issuer == "web-bff" &&
                 assertion.jwtClaimsSet.subject == "web-bff" &&
                 "$issuer/token" in assertion.jwtClaimsSet.audience &&
-                assertion.verify(com.nimbusds.jose.crypto
-                    .RSASSAVerifier(assertionKey.toRSAPublicKey()))
+                assertion.verify(RSASSAVerifier(assertionKey.toRSAPublicKey()))
         }
 
         private fun exchangeCode(exchange: HttpExchange) {
             val fields = form(exchange.requestBody.bufferedReader().use { it.readText() })
-            val digest = java.security.MessageDigest
-                .getInstance("SHA-256")
-                .digest(fields.getValue("code_verifier").toByteArray())
-            val pkce = java.util.Base64
-                .getUrlEncoder()
-                .withoutPadding()
-                .encodeToString(digest)
+            val verifier = fields.getValue("code_verifier")
+            val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray())
+            val pkce = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
             if (fields["code"] != "mock-code" || pkce != challenge || !validAssertion(fields)) {
                 exchange.json("""{"error":"invalid_grant"}""", 400)
                 return
