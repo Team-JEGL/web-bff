@@ -1,0 +1,10 @@
+spring:
+  session:
+    timeout: ${bff.idle-timeout}
+  data:
+    redis:
+      timeout: 3s
+server:
+  servlet:
+    session:
+      tracking-modes: cookie
