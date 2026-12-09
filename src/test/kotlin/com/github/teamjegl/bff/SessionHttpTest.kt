@@ -471,7 +471,7 @@ class SessionHttpTest(
 
     @Test
     fun `opaque access token without an ID token sid still allows session requests`() {
-        val callback = attemptLogin(sid = null).second
+        val callback = attemptLogin(sid = null).second.andExpect(header().string("Location", "/me"))
         val sessionCookie = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
         val now = Instant.now()
         val access = OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER, "opaque-token", now, now.plusSeconds(60))
@@ -785,7 +785,7 @@ class SessionHttpTest(
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
-                    if (sid != null) claim("sid", sid)
+                    claim("sid", sid ?: "mock-sid")
                 }
             exchange.json(
                 """
