@@ -1,5 +1,6 @@
 package com.github.teamjegl.bff
 
+import com.nimbusds.jose.JOSEObjectType
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.JWSObject
@@ -25,6 +26,7 @@ import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.json.JsonCompareMode
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
@@ -382,6 +384,8 @@ class SessionHttpTest(
     fun `back-channel logout revokes only the session with the matching issuer sid`() {
         val sid = UUID.randomUUID().toString()
         val target = loginCookie(sid)
+        val patchTarget = loginCookie(sid)
+        val csrf = profileCsrf(patchTarget)
         val other = loginCookie(UUID.randomUUID().toString())
         mvc.perform(get(PROFILE_PATH).cookie(target)).andExpect(status().isOk)
         mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
@@ -391,6 +395,13 @@ class SessionHttpTest(
             .andExpect(header().string("Cache-Control", "no-store"))
 
         mvc.perform(get(PROFILE_PATH).cookie(target)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        mvc
+            .perform(
+                patch(PROFILE_PATH)
+                    .cookie(patchTarget)
+                    .header("Origin", "https://platform.invalid")
+                    .header("X-CSRF-Token", csrf),
+            ).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
         mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
     }
 
@@ -442,7 +453,7 @@ class SessionHttpTest(
     private fun ResultActions.expectLogoutError(code: String) {
         andExpect(status().isBadRequest)
             .andExpect(header().string("Cache-Control", "no-store"))
-            .andExpect(content().string(code))
+            .andExpect(content().json("""{"error":"$code"}""", JsonCompareMode.STRICT))
     }
 
     private fun ResultActions.expectProblem(
@@ -804,7 +815,7 @@ class SessionHttpTest(
             key: RSAKey = signingKey,
             claims: JWTClaimsSet.Builder.() -> Unit = {},
         ): String =
-            token(listOf(audience), key) {
+            token(listOf(audience), key, JOSEObjectType("logout+jwt")) {
                 subject(null)
                 expirationTime(Date.from(Instant.now().plusSeconds(120)))
                 jwtID(UUID.randomUUID().toString())
@@ -816,6 +827,7 @@ class SessionHttpTest(
         private fun token(
             audience: Any,
             key: RSAKey = signingKey,
+            type: JOSEObjectType? = null,
             claims: JWTClaimsSet.Builder.() -> Unit,
         ): String {
             val now = Instant.now()
@@ -830,7 +842,11 @@ class SessionHttpTest(
                     .build()
             val signed =
                 JWSObject(
-                    JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.keyID).build(),
+                    JWSHeader
+                        .Builder(JWSAlgorithm.RS256)
+                        .keyID(key.keyID)
+                        .type(type)
+                        .build(),
                     Payload(payload.toJSONObject() + ("aud" to audience)),
                 )
             signed.sign(RSASSASigner(key))

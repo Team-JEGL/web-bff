@@ -67,8 +67,10 @@ class SessionSecurity {
             .requestCache { it.disable() }
             .csrf { it.disable() }
             .logout { it.disable() }
-            .headers { it.addHeaderWriter(StaticHeadersWriter("Cache-Control", "no-store")) }
-            .build()
+            .headers {
+                it.cacheControl { cache -> cache.disable() }
+                it.addHeaderWriter(StaticHeadersWriter("Cache-Control", "no-store"))
+            }.build()
 
     @Bean
     @Suppress("LongParameterList")
@@ -182,12 +184,14 @@ private class SessionBoundary(
         if (request.method !in safeMethods && !allowedOrigin(request)) {
             return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
         }
-        val session = request.getSession(false)
-        val expiresAt = session?.getAttribute(EXPIRES_AT) as? Instant
-        try {
-            if (session != null && (isExpired(expiresAt) || isRevoked(request))) session.invalidate()
-        } catch (_: DataAccessException) {
-            return problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+        val revoked =
+            try {
+                invalidateExpiredOrRevokedSession(request)
+            } catch (_: DataAccessException) {
+                return problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+            }
+        if (revoked && SESSION_TOKEN_REQUEST.matches(request)) {
+            return problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
         }
         val logoutPath = request.servletPath == "/api/v1/auth/logout" || request.requestURI == "/api/v1/auth/logout"
         if (logoutPath && request.method == HttpMethod.POST.name()) {
@@ -201,10 +205,19 @@ private class SessionBoundary(
         chain.doFilter(request, response)
     }
 
-    private fun isExpired(expiresAt: Instant?): Boolean = expiresAt != null && !expiresAt.isAfter(Instant.now())
+    private fun invalidateExpiredOrRevokedSession(request: HttpServletRequest): Boolean {
+        val session = request.getSession(false) ?: return false
+        val expiresAt = session.getAttribute(EXPIRES_AT) as? Instant
+        val context = session.getAttribute(SPRING_SECURITY_CONTEXT_KEY) as? SecurityContext
+        val revoked = isRevoked(request, context)
+        if (revoked || expiresAt?.isAfter(Instant.now()) == false) session.invalidate()
+        return revoked
+    }
 
-    private fun isRevoked(request: HttpServletRequest): Boolean {
-        val context = request.getSession(false)?.getAttribute(SPRING_SECURITY_CONTEXT_KEY) as? SecurityContext
+    private fun isRevoked(
+        request: HttpServletRequest,
+        context: SecurityContext?,
+    ): Boolean {
         val authentication = context?.authentication as? OAuth2AuthenticationToken ?: return false
         val user = authentication.principal as? OidcUser ?: return false
         val sid = user.idToken.claims["sid"] as? String ?: accessTokenSid(authentication, request)

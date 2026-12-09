@@ -4,7 +4,6 @@ import com.nimbusds.jwt.SignedJWT
 import org.springframework.dao.DataAccessException
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.script.DefaultRedisScript
-import org.springframework.http.CacheControl
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -13,6 +12,8 @@ import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm
 import org.springframework.security.oauth2.jwt.Jwt
 import org.springframework.security.oauth2.jwt.JwtException
+import org.springframework.security.oauth2.jwt.JwtIssuerValidator
+import org.springframework.security.oauth2.jwt.JwtTypeValidator
 import org.springframework.security.oauth2.jwt.JwtValidators
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder
 import org.springframework.stereotype.Component
@@ -37,24 +38,24 @@ class BackChannelLogoutHttp(
     @PostMapping(BACKCHANNEL_LOGOUT_PATH, consumes = [MediaType.APPLICATION_FORM_URLENCODED_VALUE])
     fun logout(
         @RequestBody(required = false) form: MultiValueMap<String, String>?,
-    ): ResponseEntity<String> {
+    ): ResponseEntity<Map<String, String>> {
         val token = form?.get("logout_token")?.singleOrNull()?.let(tokens::validate)
-        val response =
-            try {
-                when {
-                    token == null -> HttpStatus.BAD_REQUEST to "LOGOUT_TOKEN_INVALID"
-                    !revocations.revoke(token) -> HttpStatus.BAD_REQUEST to "LOGOUT_TOKEN_REPLAY"
-                    else -> HttpStatus.OK to ""
-                }
-            } catch (_: DataAccessException) {
-                HttpStatus.SERVICE_UNAVAILABLE to "DEPENDENCY_UNAVAILABLE"
+        return try {
+            when {
+                token == null -> error(HttpStatus.BAD_REQUEST, "LOGOUT_TOKEN_INVALID")
+                !revocations.revoke(token) -> error(HttpStatus.BAD_REQUEST, "LOGOUT_TOKEN_REPLAY")
+                else -> ResponseEntity.ok().build()
             }
-        return ResponseEntity
-            .status(response.first)
-            .cacheControl(CacheControl.noStore())
-            .contentType(MediaType.TEXT_PLAIN)
-            .body(response.second)
+        } catch (_: DataAccessException) {
+            error(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+        }
     }
+
+    private fun error(
+        status: HttpStatus,
+        code: String,
+    ): ResponseEntity<Map<String, String>> =
+        ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body(mapOf("error" to code))
 }
 
 data class LogoutToken(
@@ -76,7 +77,14 @@ class LogoutTokens(
             .validateType(false)
             .restOperations(RestTemplate(oidcRequestFactory()))
             .build()
-            .apply { setJwtValidator(JwtValidators.createDefaultWithIssuer(policy.issuer.toString())) }
+            .apply {
+                setJwtValidator(
+                    JwtValidators.createDefaultWithValidators(
+                        JwtIssuerValidator(policy.issuer.toString()),
+                        JwtTypeValidator("logout+jwt", "JWT").apply { setAllowEmpty(true) },
+                    ),
+                )
+            }
 
     fun validate(token: String): LogoutToken? {
         val jwt =
