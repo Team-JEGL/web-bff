@@ -23,8 +23,20 @@ OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callbac
 
 로그아웃에서는 로컬 세션을 먼저 폐기하고 OP에 refresh token 폐기를 요청한다.
 현재 auth-service의 OIDC 로그아웃 처리는 "id_token_hint"를 요구하며,
-로그아웃 후 이동 URL 등록과 Back-Channel Logout 송신도 지원 범위에 포함되지 않았다.
+로그아웃 후 이동 URL은 OP에 등록해야 한다.
 토큰을 브라우저에 전달하지 않는 형태의 OP 로그아웃은 auth-service 연동 과제로 남는다.
+
+## OIDC Back-Channel Logout
+
+auth-service에서 BFF client의 `auth.oauth.clients[<index>].back-channel-logout-uri`를
+`https://<auth-service에서 접근 가능한 BFF 호스트>/api/v1/auth/backchannel-logout`으로 설정한다.
+BFF는 OIDC discovery의 JWKS로 RS256 서명을 검증하고 기존 `BFF_ISSUER`와
+`BFF_CLIENT_ID`를 사용한다. 발신 요청은 `application/x-www-form-urlencoded` 본문에
+`logout_token`을 담는다. 등록된 URI는 리다이렉트 없이 응답해야 한다.
+
+유효한 알림은 대상 세션이 없어도 200을 반환한다. 동일한 outbox ID(`jti`)는 Redis에
+24시간 보관한다. 이미 처리된 ID의 유효한 알림은 세션을 다시 폐기하지 않고 200을 반환한다. 세션 폐기도 Redis에
+기록하며, 기존 세션 쿠키가 다시 들어오면 해당 Spring Session을 제거한다.
 
 ## 본인 프로필
 
