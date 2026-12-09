@@ -40,12 +40,10 @@ class BackChannelLogoutHttp(
         @RequestBody(required = false) form: MultiValueMap<String, String>?,
     ): ResponseEntity<Map<String, String>> {
         val token = form?.get("logout_token")?.singleOrNull()?.let(tokens::validate)
+        if (token == null) return error(HttpStatus.BAD_REQUEST, "LOGOUT_TOKEN_INVALID")
         return try {
-            when {
-                token == null -> error(HttpStatus.BAD_REQUEST, "LOGOUT_TOKEN_INVALID")
-                !revocations.revoke(token) -> error(HttpStatus.BAD_REQUEST, "LOGOUT_TOKEN_REPLAY")
-                else -> ResponseEntity.ok().build()
-            }
+            revocations.revoke(token)
+            ResponseEntity.ok().build()
         } catch (_: DataAccessException) {
             error(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
         }
@@ -133,15 +131,15 @@ class SessionRevocations(
     private val namespace = "web-bff:logout:{${digest("${policy.issuer}|${policy.clientId}")}}"
     private val revocationTtl = policy.sessionLifetime.plusMinutes(5)
 
-    fun revoke(token: LogoutToken): Boolean {
+    fun revoke(token: LogoutToken) {
         val target = token.sid?.let { key("sid", it) } ?: key("sub", requireNotNull(token.subject))
-        return redis.execute(
+        redis.execute(
             REVOKE,
             listOf(key("jti", token.id), target),
             token.issuedAt.epochSecond.toString(),
             revocationTtl.toMillis().toString(),
             REPLAY_TTL.toMillis().toString(),
-        ) == 1L
+        )
     }
 
     // Check existing and newly saved Spring Sessions against the same revocation records.

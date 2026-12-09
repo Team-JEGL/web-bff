@@ -35,7 +35,7 @@ BFF는 OIDC discovery의 JWKS로 RS256 서명을 검증하고 기존 `BFF_ISSUER
 `logout_token`을 담는다. 등록된 URI는 리다이렉트 없이 응답해야 한다.
 
 유효한 알림은 대상 세션이 없어도 200을 반환한다. 동일한 outbox ID(`jti`)는 Redis에
-24시간 보관하며 재전송 시 400 `LOGOUT_TOKEN_REPLAY`를 반환한다. 세션 폐기도 Redis에
+24시간 보관한다. 이미 처리된 ID의 유효한 알림은 세션을 다시 폐기하지 않고 200을 반환한다. 세션 폐기도 Redis에
 기록하며, 기존 세션 쿠키가 다시 들어오면 해당 Spring Session을 제거한다.
 
 ## 본인 프로필

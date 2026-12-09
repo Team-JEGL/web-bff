@@ -424,13 +424,31 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `back-channel logout accepts an unknown subject and rejects a replay`() {
+    fun `back-channel logout accepts an unknown subject`() {
         val delivery = logoutToken { subject(UUID.randomUUID().toString()) }
         postLogoutToken(delivery)
             .andExpect(status().isOk)
             .andExpect(header().string("Cache-Control", "no-store"))
+    }
 
-        postLogoutToken(delivery).expectLogoutError("LOGOUT_TOKEN_REPLAY")
+    @Test
+    fun `back-channel logout acknowledges a processed jti without revoking a second session`() {
+        val sid = UUID.randomUUID().toString()
+        val otherSid = UUID.randomUUID().toString()
+        val target = loginCookie(sid)
+        val other = loginCookie(otherSid)
+        val jti = UUID.randomUUID().toString()
+        val delivery = logoutToken(sid = sid) { jwtID(jti) }
+
+        postLogoutToken(delivery).andExpect(status().isOk)
+        mvc.perform(get(PROFILE_PATH).cookie(target)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+
+        postLogoutToken(delivery)
+            .andExpect(status().isOk)
+            .andExpect(header().string("Cache-Control", "no-store"))
+        postLogoutToken(logoutToken(sid = otherSid) { jwtID(jti) }).andExpect(status().isOk)
+        postLogoutToken(logoutToken(sid = otherSid, key = untrustedKey) { jwtID(jti) }).expectLogoutError("LOGOUT_TOKEN_INVALID")
+        mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
     }
 
     private fun loginCookie(sid: String): Cookie =
