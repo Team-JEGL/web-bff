@@ -22,6 +22,7 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.HttpMethod
+import org.springframework.http.MediaType
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
@@ -46,6 +47,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -376,6 +378,73 @@ class SessionHttpTest(
         }
     }
 
+    @Test
+    fun `back-channel logout revokes only the session with the matching issuer sid`() {
+        val sid = UUID.randomUUID().toString()
+        val target = loginCookie(sid)
+        val other = loginCookie(UUID.randomUUID().toString())
+        mvc.perform(get(PROFILE_PATH).cookie(target)).andExpect(status().isOk)
+        mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
+
+        postLogoutToken(logoutToken(sid = sid))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Cache-Control", "no-store"))
+
+        mvc.perform(get(PROFILE_PATH).cookie(target)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
+    }
+
+    @Test
+    fun `back-channel logout rejects an invalid signature audience missing events and nonce`() {
+        val sid = UUID.randomUUID().toString()
+        val target = loginCookie(sid)
+        val invalidTokens =
+            listOf(
+                logoutToken(sid = sid, key = untrustedKey),
+                logoutToken(sid = sid, audience = "other-client"),
+                logoutToken(sid = sid) { claim("events", null) },
+                logoutToken(sid = sid) { claim("nonce", "unexpected") },
+            )
+
+        for (invalid in invalidTokens) {
+            postLogoutToken(invalid).expectLogoutError("LOGOUT_TOKEN_INVALID")
+            mvc.perform(get(PROFILE_PATH).cookie(target)).andExpect(status().isOk)
+        }
+    }
+
+    @Test
+    fun `back-channel logout accepts an unknown subject and rejects a replay`() {
+        val delivery = logoutToken { subject(UUID.randomUUID().toString()) }
+        postLogoutToken(delivery)
+            .andExpect(status().isOk)
+            .andExpect(header().string("Cache-Control", "no-store"))
+
+        postLogoutToken(delivery).expectLogoutError("LOGOUT_TOKEN_REPLAY")
+    }
+
+    private fun loginCookie(sid: String): Cookie =
+        cookie(
+            attemptLogin(sid = sid)
+                .second
+                .andExpect(header().string("Location", "/me"))
+                .andReturn()
+                .response
+                .getHeader("Set-Cookie"),
+        )
+
+    private fun postLogoutToken(token: String): ResultActions =
+        mvc.perform(
+            post("/api/v1/auth/backchannel-logout")
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .content("logout_token=$token"),
+        )
+
+    private fun ResultActions.expectLogoutError(code: String) {
+        andExpect(status().isBadRequest)
+            .andExpect(header().string("Cache-Control", "no-store"))
+            .andExpect(content().string(code))
+    }
+
     private fun ResultActions.expectProblem(
         statusCode: Int,
         code: String,
@@ -418,6 +487,7 @@ class SessionHttpTest(
         audience: Any = listOf("auth-service"),
         idTokenFault: IdTokenFault? = null,
         accessLifetime: Int = 900,
+        sid: String = UUID.randomUUID().toString(),
     ): Pair<Cookie, ResultActions> {
         val login =
             mvc
@@ -432,6 +502,7 @@ class SessionHttpTest(
         accessAudience = audience
         fault = idTokenFault
         accessExpiresIn = accessLifetime
+        issuerSessionId = sid
 
         val callback =
             mvc
@@ -471,6 +542,10 @@ class SessionHttpTest(
     companion object {
         private const val PROFILE_PATH = "/api/v1/me/profile"
         private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
+        private const val LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
+
+        @Volatile
+        private lateinit var issuerSessionId: String
 
         @Volatile
         private lateinit var nonce: String
@@ -572,13 +647,14 @@ class SessionHttpTest(
                 exchange.json("""{"error":"invalid_grant"}""", 400)
                 return
             }
-            val id = idToken(fault)
+            val sid = issuerSessionId
+            val id = idToken(fault, sid)
             val access =
                 token(accessAudience) {
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
-                    claim("sid", "mock-sid")
+                    claim("sid", sid)
                 }
             exchange.json(
                 """
@@ -706,10 +782,14 @@ class SessionHttpTest(
             exchange.json("{}", if (revoked != null) 200 else 400)
         }
 
-        private fun idToken(fault: IdTokenFault?): String {
+        private fun idToken(
+            fault: IdTokenFault?,
+            sid: String,
+        ): String {
             val audience = if (fault == IdTokenFault.AUDIENCE) "another-client" else "web-bff"
             val key = if (fault == IdTokenFault.SIGNATURE) untrustedKey else signingKey
             return token(listOf(audience), key) {
+                claim("sid", sid)
                 claim("nonce", if (fault == IdTokenFault.NONCE) "non-matching-nonce" else nonce)
                 if (fault == IdTokenFault.EXPIRED) {
                     issueTime(Date.from(Instant.now().minusSeconds(900)))
@@ -717,6 +797,21 @@ class SessionHttpTest(
                 }
             }
         }
+
+        private fun logoutToken(
+            sid: String? = null,
+            audience: String = "web-bff",
+            key: RSAKey = signingKey,
+            claims: JWTClaimsSet.Builder.() -> Unit = {},
+        ): String =
+            token(listOf(audience), key) {
+                subject(null)
+                expirationTime(Date.from(Instant.now().plusSeconds(120)))
+                jwtID(UUID.randomUUID().toString())
+                claim("events", mapOf(LOGOUT_EVENT to emptyMap<String, Any>()))
+                claim("sid", sid)
+                claims()
+            }
 
         private fun token(
             audience: Any,
