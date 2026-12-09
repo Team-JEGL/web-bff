@@ -38,6 +38,10 @@ BFF는 OIDC discovery의 JWKS로 RS256 서명을 검증하고 기존 `BFF_ISSUER
 24시간 보관한다. 이미 처리된 ID의 유효한 알림은 세션을 다시 폐기하지 않고 200을 반환한다. 세션 폐기도 Redis에
 기록하며, 기존 세션 쿠키가 다시 들어오면 해당 Spring Session을 제거한다.
 
+Back-Channel Logout 알림을 처리할 때 Redis에 세션 폐기를 기록하지 못하면
+HTTP 503 `DEPENDENCY_UNAVAILABLE`을 반환한다. 세션 요청에서 Redis로 폐기 여부를
+확인하지 못해도 요청 처리를 중단하고 같은 HTTP 503을 반환한다(fail-closed).
+
 ## 본인 프로필
 
 `GET /api/v1/me/profile`과 `PATCH /api/v1/me/profile`은 user-service의
