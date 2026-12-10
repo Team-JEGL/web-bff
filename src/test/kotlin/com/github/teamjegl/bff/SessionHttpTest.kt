@@ -19,13 +19,27 @@ import org.assertj.core.api.Assertions.assertThat
 import org.hamcrest.Matchers.matchesPattern
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.extension.ExtendWith
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.doReturn
+import org.mockito.Mockito.doThrow
+import org.mockito.Mockito.mock
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
+import org.springframework.security.oauth2.client.registration.ClientRegistration
+import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizedClientRepository
+import org.springframework.security.oauth2.core.OAuth2AccessToken
+import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.test.json.JsonCompareMode
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActions
@@ -49,6 +63,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
 import java.util.Date
+import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -57,9 +72,17 @@ import java.util.concurrent.TimeUnit
 @SpringBootTest
 @AutoConfigureMockMvc
 @Testcontainers
+@ExtendWith(OutputCaptureExtension::class)
 class SessionHttpTest(
     @param:Autowired private val mvc: MockMvc,
+    @param:Autowired private val registration: ClientRegistration,
 ) {
+    @MockitoSpyBean
+    private lateinit var revocations: SessionRevocations
+
+    @MockitoSpyBean
+    private lateinit var authorizedClients: HttpSessionOAuth2AuthorizedClientRepository
+
     @Test
     fun `anonymous session sets a secure cookie and exposes a CSRF token`() {
         val response =
@@ -432,12 +455,84 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `back-channel logout acknowledges a processed jti without revoking a second session`() {
+    fun `back-channel logout distinguishes a JWKS outage from an unknown key`() {
+        val unknownKey = RSAKeyGenerator(2048).keyID("unknown").generate()
+        val delivery = logoutToken(sid = UUID.randomUUID().toString(), key = unknownKey)
+        jwksUnavailable = true
+        try {
+            postLogoutToken(delivery)
+                .andExpect(status().isServiceUnavailable)
+                .andExpect(jsonPath("$.error").value("DEPENDENCY_UNAVAILABLE"))
+        } finally {
+            jwksUnavailable = false
+        }
+        postLogoutToken(delivery).expectLogoutError("LOGOUT_TOKEN_INVALID")
+    }
+
+    @Test
+    fun `opaque access token without an ID token sid still allows session requests`() {
+        val callback = attemptLogin(sid = null).second.andExpect(header().string("Location", "/me"))
+        val sessionCookie = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+        val now = Instant.now()
+        val access = OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER, "opaque-token", now, now.plusSeconds(60))
+        val client = OAuth2AuthorizedClient(registration, SUBJECT, access)
+        doReturn(client).`when`(authorizedClients).loadAuthorizedClient<OAuth2AuthorizedClient>(any(), any(), any())
+
+        mvc
+            .perform(get("/api/v1/session").cookie(sessionCookie))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.authenticated").value(true))
+    }
+
+    @Test
+    fun `back-channel logout logs Redis write failures without exception details`(output: CapturedOutput) {
+        val sid = UUID.randomUUID().toString()
+        val jti = UUID.randomUUID().toString()
+        val delivery = logoutToken(sid = sid) { jwtID(jti) }
+        val token =
+            LogoutToken(
+                jti,
+                SignedJWT
+                    .parse(delivery)
+                    .jwtClaimsSet.issueTime
+                    .toInstant(),
+                sid,
+                null,
+            )
+        val failure = RedisConnectionFailureException("sensitive-key")
+        doThrow(failure).`when`(revocations).revoke(token)
+
+        postLogoutToken(delivery)
+            .andExpect(status().isServiceUnavailable)
+            .andExpect(jsonPath("$.error").value("DEPENDENCY_UNAVAILABLE"))
+        assertThat(output.all)
+            .contains("code=LOGOUT_REVOCATION_REDIS_UNAVAILABLE exception=RedisConnectionFailureException")
+            .doesNotContain(delivery, sid, "sensitive-key")
+    }
+
+    @Test
+    fun `session requests log Redis read failures without exception details`(output: CapturedOutput) {
+        val sid = UUID.randomUUID().toString()
+        val sessionCookie = loginCookie(sid)
+        val failure = RedisConnectionFailureException("sensitive-key")
+        val placeholderUser = mock(OidcUser::class.java)
+        doThrow(failure).`when`(revocations).isRevoked(any<OidcUser>() ?: placeholderUser, any())
+
+        mvc.perform(get(PROFILE_PATH).cookie(sessionCookie)).expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
+        assertThat(output.all)
+            .contains("code=SESSION_REVOCATION_REDIS_UNAVAILABLE exception=RedisConnectionFailureException")
+            .doesNotContain(sid, "sensitive-key")
+    }
+
+    @Test
+    fun `back-channel logout logs conflicting sid without revoking a second session`(output: CapturedOutput) {
         val sid = UUID.randomUUID().toString()
         val otherSid = UUID.randomUUID().toString()
         val target = loginCookie(sid)
         val other = loginCookie(otherSid)
         val jti = UUID.randomUUID().toString()
+        val hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(jti.toByteArray()))
+        val warning = "Back-channel logout jti reused with a different sid: jtiHash=$hash"
         val delivery = logoutToken(sid = sid) { jwtID(jti) }
 
         postLogoutToken(delivery).andExpect(status().isOk)
@@ -446,7 +541,9 @@ class SessionHttpTest(
         postLogoutToken(delivery)
             .andExpect(status().isOk)
             .andExpect(header().string("Cache-Control", "no-store"))
+        assertThat(output.all).doesNotContain(warning)
         postLogoutToken(logoutToken(sid = otherSid) { jwtID(jti) }).andExpect(status().isOk)
+        assertThat(output.all).contains(warning).doesNotContain(jti, sid, otherSid)
         postLogoutToken(logoutToken(sid = otherSid, key = untrustedKey) { jwtID(jti) }).expectLogoutError("LOGOUT_TOKEN_INVALID")
         mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
     }
@@ -516,7 +613,7 @@ class SessionHttpTest(
         audience: Any = listOf("auth-service"),
         idTokenFault: IdTokenFault? = null,
         accessLifetime: Int = 900,
-        sid: String = UUID.randomUUID().toString(),
+        sid: String? = UUID.randomUUID().toString(),
     ): Pair<Cookie, ResultActions> {
         val login =
             mvc
@@ -574,7 +671,7 @@ class SessionHttpTest(
         private const val LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 
         @Volatile
-        private lateinit var issuerSessionId: String
+        private var issuerSessionId: String? = null
 
         @Volatile
         private lateinit var nonce: String
@@ -587,6 +684,9 @@ class SessionHttpTest(
 
         @Volatile
         private var fault: IdTokenFault? = null
+
+        @Volatile
+        private var jwksUnavailable = false
 
         @Volatile
         private var revoked: String? = null
@@ -642,7 +742,9 @@ class SessionHttpTest(
                 exchange.sendResponseHeaders(200, metadata.size.toLong())
                 exchange.responseBody.use { it.write(metadata) }
             }
-            server.createContext("/jwks") { it.json(JWKSet(signingKey.toPublicJWK()).toString()) }
+            server.createContext("/jwks") {
+                if (jwksUnavailable) it.json("{}", 503) else it.json(JWKSet(signingKey.toPublicJWK()).toString())
+            }
             server.createContext("/token", ::exchangeCode)
             server.createContext("/revoke", ::revokeRefresh)
             server.createContext("/api/v1/profiles/me", ::profile)
@@ -683,7 +785,7 @@ class SessionHttpTest(
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
-                    claim("sid", sid)
+                    claim("sid", sid ?: "mock-sid")
                 }
             exchange.json(
                 """
@@ -813,12 +915,12 @@ class SessionHttpTest(
 
         private fun idToken(
             fault: IdTokenFault?,
-            sid: String,
+            sid: String?,
         ): String {
             val audience = if (fault == IdTokenFault.AUDIENCE) "another-client" else "web-bff"
             val key = if (fault == IdTokenFault.SIGNATURE) untrustedKey else signingKey
             return token(listOf(audience), key) {
-                claim("sid", sid)
+                if (sid != null) claim("sid", sid)
                 claim("nonce", if (fault == IdTokenFault.NONCE) "non-matching-nonce" else nonce)
                 if (fault == IdTokenFault.EXPIRED) {
                     issueTime(Date.from(Instant.now().minusSeconds(900)))

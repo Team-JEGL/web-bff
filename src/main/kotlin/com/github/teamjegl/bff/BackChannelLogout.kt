@@ -1,6 +1,8 @@
 package com.github.teamjegl.bff
 
+import com.nimbusds.jose.RemoteKeySourceException
 import com.nimbusds.jwt.SignedJWT
+import org.slf4j.LoggerFactory
 import org.springframework.dao.DataAccessException
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.script.DefaultRedisScript
@@ -35,16 +37,24 @@ class BackChannelLogoutHttp(
     private val tokens: LogoutTokens,
     private val revocations: SessionRevocations,
 ) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
     @PostMapping(BACKCHANNEL_LOGOUT_PATH, consumes = [MediaType.APPLICATION_FORM_URLENCODED_VALUE])
     fun logout(
         @RequestBody(required = false) form: MultiValueMap<String, String>?,
     ): ResponseEntity<Map<String, String>> {
-        val token = form?.get("logout_token")?.singleOrNull()?.let(tokens::validate)
+        val token =
+            try {
+                form?.get("logout_token")?.singleOrNull()?.let(tokens::validate)
+            } catch (_: LogoutKeysUnavailable) {
+                return error(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+            }
         if (token == null) return error(HttpStatus.BAD_REQUEST, "LOGOUT_TOKEN_INVALID")
         return try {
             revocations.revoke(token)
             ResponseEntity.ok().build()
-        } catch (_: DataAccessException) {
+        } catch (failure: DataAccessException) {
+            log.warn("code=LOGOUT_REVOCATION_REDIS_UNAVAILABLE exception={}", failure.javaClass.simpleName)
             error(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
         }
     }
@@ -62,6 +72,10 @@ data class LogoutToken(
     val sid: String?,
     val subject: String?,
 )
+
+private class LogoutKeysUnavailable(
+    cause: JwtException,
+) : RuntimeException(cause)
 
 @Component
 class LogoutTokens(
@@ -88,7 +102,8 @@ class LogoutTokens(
         val jwt =
             try {
                 decoder.decode(token)
-            } catch (_: JwtException) {
+            } catch (failure: JwtException) {
+                if (failure.cause is RemoteKeySourceException) throw LogoutKeysUnavailable(failure)
                 return null
             }
         if (policy.clientId !in jwt.audience.orEmpty() || !validTime(jwt, Instant.now())) return null
@@ -127,19 +142,25 @@ class SessionRevocations(
     private val redis: StringRedisTemplate,
     policy: BffPolicy,
 ) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
     // Use the same Redis slot for replay and revocation keys so both writes are atomic.
     private val namespace = "web-bff:logout:{${digest("${policy.issuer}|${policy.clientId}")}}"
     private val revocationTtl = policy.sessionLifetime.plusMinutes(5)
 
     fun revoke(token: LogoutToken) {
         val target = token.sid?.let { key("sid", it) } ?: key("sub", requireNotNull(token.subject))
-        redis.execute(
-            REVOKE,
-            listOf(key("jti", token.id), target),
-            token.issuedAt.epochSecond.toString(),
-            revocationTtl.toMillis().toString(),
-            REPLAY_TTL.toMillis().toString(),
-        )
+        val sidHash = token.sid?.let(::digest) ?: "1"
+        val result =
+            redis.execute(
+                REVOKE,
+                listOf(key("jti", token.id), target),
+                token.issuedAt.epochSecond.toString(),
+                revocationTtl.toMillis().toString(),
+                REPLAY_TTL.toMillis().toString(),
+                sidHash,
+            )
+        if (result == SID_MISMATCH) log.warn("Back-channel logout jti reused with a different sid: jtiHash={}", digest(token.id))
     }
 
     // Check existing and newly saved Spring Sessions against the same revocation records.
@@ -161,16 +182,22 @@ class SessionRevocations(
     ): String = "$namespace:$kind:${digest(value)}"
 
     private companion object {
+        const val SID_MISMATCH = 2L
         val REPLAY_TTL: Duration = Duration.ofDays(1)
         val REVOKE =
             DefaultRedisScript(
                 """
-                if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+                local processed = redis.call('GET', KEYS[1])
+                if processed then
+                    -- The value '1' marks subject-based revocations and records from older versions.
+                    if processed ~= '1' and ARGV[4] ~= '1' and processed ~= ARGV[4] then return 2 end
+                    return 0
+                end
                 local previous = redis.call('GET', KEYS[2])
                 if not previous or tonumber(ARGV[1]) >= tonumber(previous) then
                     redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[2])
                 end
-                redis.call('SET', KEYS[1], '1', 'PX', ARGV[3])
+                redis.call('SET', KEYS[1], ARGV[4], 'PX', ARGV[3])
                 return 1
                 """.trimIndent(),
                 Long::class.javaObjectType,

@@ -4,6 +4,7 @@ import com.nimbusds.jwt.SignedJWT
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.slf4j.LoggerFactory
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
@@ -31,6 +32,7 @@ import org.springframework.security.web.header.writers.StaticHeadersWriter
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher
 import org.springframework.session.web.http.DefaultCookieSerializer
 import org.springframework.web.filter.OncePerRequestFilter
+import java.text.ParseException
 import java.time.Instant
 
 private val backChannelLogout = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, BACKCHANNEL_LOGOUT_PATH)
@@ -173,6 +175,7 @@ private class SessionBoundary(
     private val revocations: SessionRevocations,
     private val authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
 ) : OncePerRequestFilter() {
+    private val log = LoggerFactory.getLogger(javaClass)
     private val safeMethods = setOf("GET", "HEAD", "OPTIONS", "TRACE")
 
     override fun doFilterInternal(
@@ -187,7 +190,8 @@ private class SessionBoundary(
         val revoked =
             try {
                 invalidateExpiredOrRevokedSession(request)
-            } catch (_: DataAccessException) {
+            } catch (failure: DataAccessException) {
+                log.warn("code=SESSION_REVOCATION_REDIS_UNAVAILABLE exception={}", failure.javaClass.simpleName)
                 return problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
             }
         if (revoked && SESSION_TOKEN_REQUEST.matches(request)) {
@@ -235,7 +239,11 @@ private class SessionBoundary(
                 request,
             ) ?: return null
         // Older sessions may carry the issuer sid only in the already verified access token.
-        return SignedJWT.parse(client.accessToken.tokenValue).jwtClaimsSet.getStringClaim("sid")
+        return try {
+            SignedJWT.parse(client.accessToken.tokenValue).jwtClaimsSet.getStringClaim("sid")
+        } catch (_: ParseException) {
+            null
+        }
     }
 
     private fun allowedOrigin(request: HttpServletRequest): Boolean =
