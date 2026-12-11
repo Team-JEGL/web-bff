@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.http.HttpMethod
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
@@ -60,6 +61,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @Testcontainers
 class RelayHttpTest(
     @param:Autowired private val mvc: MockMvc,
+    @param:Autowired private val redisTemplate: StringRedisTemplate,
 ) {
     @BeforeEach
     fun reset() {
@@ -71,6 +73,8 @@ class RelayHttpTest(
         accessExpiresIn = 900
         downstreamDelay = 0
         refreshCalls.set(0)
+        onDownstream = null
+        onRefresh = null
     }
 
     @Test
@@ -299,6 +303,7 @@ class RelayHttpTest(
                     else -> 403
                 }
             assertThat(status).describedAs(path).isEqualTo(expected)
+            if (expected == 200) assertThat(sent).describedAs(path).containsExactly("/api/v1/me/blocks")
             if (expected != 200) assertThat(sent).describedAs(path).isEmpty()
         }
     }
@@ -356,6 +361,35 @@ class RelayHttpTest(
     }
 
     @Test
+    fun `Problem length limits count Unicode code points so supplementary characters pass`() {
+        val session = login()
+        // Each U+1F600 is one code point but two UTF-16 units, so these values are within limits only as code points.
+        val title = "\uD83D\uDE00".repeat(200)
+        val detail = "\uD83D\uDE00".repeat(2000)
+        val errorDetail = "\uD83D\uDE00".repeat(500)
+        stub =
+            Stub(
+                409,
+                "application/problem+json",
+                """
+                {"type":"urn:team-jegl:problem:content-conflict","title":"$title","status":409,
+                "code":"CONTENT_CONFLICT","traceId":"0123456789abcdef0123456789abcdef","instance":"/api/v1/contents",
+                "detail":"$detail","errors":[{"pointer":"/title","code":"DUPLICATE","detail":"$errorDetail"}]}
+                """.trimIndent(),
+            )
+        mvc
+            .perform(
+                session
+                    .request(HttpMethod.POST, "/api/v1/contents")
+                    .contentType("application/json")
+                    .content("{}"),
+            ).expectProblem(409, "CONTENT_CONFLICT", "/api/v1/contents")
+            .andExpect(jsonPath("$.title").value(title))
+            .andExpect(jsonPath("$.detail").value(detail))
+            .andExpect(jsonPath("$.errors[0].detail").value(errorDetail))
+    }
+
+    @Test
     fun `client error Problems with non-contract member types or nested data become a BFF dependency Problem`() {
         val session = login()
         val base =
@@ -376,6 +410,7 @@ class RelayHttpTest(
                 """"errors":[{"pointer":"/title"}]""",
                 """"errors":[{"pointer":"/title","code":"REQUIRED","detail":"${"x".repeat(501)}"}]""",
                 """"title":{"internal":"Bad Request"}""",
+                """"title":"${"\uD83D\uDE00".repeat(201)}"""",
                 """"status":"400"""",
             )
         for (member in invalid) {
@@ -454,54 +489,86 @@ class RelayHttpTest(
     }
 
     @Test
-    fun `overlapping requests of one session wait for the lock and refresh the token only once`() {
+    fun `overlapping requests of one session answer 503 at once and the token is refreshed only once`() {
         accessExpiresIn = 1
         val session = login()
-        downstreamDelay = 400
-        val statuses = concurrently(session, 3)
-        assertThat(statuses).containsOnly(200)
+        downstreamDelay = 1500
+        val results = concurrently(session, 3)
+        assertThat(results.map { it.first }).containsExactly(200, 503, 503)
+        // The overlapping requests do not wait for the first one, which spends 1.5 s downstream.
+        assertThat(results.drop(1).map { it.second }).allMatch { it < 1000 }
         assertThat(refreshCalls.get()).isEqualTo(1)
-        assertThat(received).hasSize(3)
-        assertThat(received.map { it.token }.toSet()).hasSize(1)
+        assertThat(received).hasSize(1)
     }
 
     @Test
-    fun `a request still waiting when the lock wait ends answers 503`() {
+    fun `a request whose session lease was lost does not refresh the stored token`() {
         val session = login()
-        downstreamDelay = 2500
-        val statuses = concurrently(session, 2)
-        assertThat(statuses).containsExactlyInAnyOrder(200, 503)
+        rejectedCalls = 1
+        onDownstream = { takeSessionLocks() }
+        mvc
+            .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
+            .expectProblem(503, "DEPENDENCY_UNAVAILABLE", "/api/v1/me/blocks")
+        assertThat(refreshCalls.get()).isZero()
         assertThat(received).hasSize(1)
+        val original = received.single().token
+
+        releaseSessionLocks()
+        received.clear()
+        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).andExpect(status().isOk)
+        assertThat(received.single().token).isEqualTo(original)
+    }
+
+    @Test
+    fun `a token rotated after the session lease was lost is not saved`() {
+        accessExpiresIn = 1
+        val session = login()
+        onRefresh = { takeSessionLocks() }
+        mvc
+            .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
+            .expectProblem(503, "DEPENDENCY_UNAVAILABLE", "/api/v1/me/blocks")
+        assertThat(refreshCalls.get()).isEqualTo(1)
+        assertThat(received).isEmpty()
+
+        // The session still holds the expired token, so the next request refreshes again and the session survives.
+        releaseSessionLocks()
+        onRefresh = null
+        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).andExpect(status().isOk)
+        assertThat(refreshCalls.get()).isEqualTo(2)
+        assertThat(received).hasSize(1)
+    }
+
+    // Simulates an expired lease that another request of the same session acquired.
+    private fun takeSessionLocks() {
+        val keys = redisTemplate.keys("web-bff:profile-lock:*")
+        assertThat(keys).isNotEmpty()
+        keys.forEach { redisTemplate.opsForValue().set(it, "another-request") }
+    }
+
+    private fun releaseSessionLocks() {
+        redisTemplate.delete(redisTemplate.keys("web-bff:profile-lock:*"))
     }
 
     private fun concurrently(
         session: Session,
         count: Int,
-    ): List<Int> =
+    ): List<Pair<Int, Long>> =
         Executors.newFixedThreadPool(count).use { executor ->
-            val first =
-                executor.submit(
-                    Callable {
+            val call =
+                Callable {
+                    val started = System.nanoTime()
+                    val status =
                         mvc
                             .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
                             .andReturn()
                             .response.status
-                    },
-                )
+                    status to TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                }
+            val first = executor.submit(call)
             // Let the first request take the session lock before the others arrive.
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
             while (received.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
-            val others =
-                (2..count).map {
-                    executor.submit(
-                        Callable {
-                            mvc
-                                .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
-                                .andReturn()
-                                .response.status
-                        },
-                    )
-                }
+            val others = (2..count).map { executor.submit(call) }
             (listOf(first) + others).map { it.get(10, TimeUnit.SECONDS) }
         }
 
@@ -620,6 +687,12 @@ class RelayHttpTest(
         private val refreshCalls = AtomicInteger()
 
         @Volatile
+        private var onDownstream: (() -> Unit)? = null
+
+        @Volatile
+        private var onRefresh: (() -> Unit)? = null
+
+        @Volatile
         private lateinit var nonce: String
 
         @Volatile
@@ -660,7 +733,10 @@ class RelayHttpTest(
         private fun token(exchange: HttpExchange) {
             val fields = form(exchange.requestBody.bufferedReader().use { it.readText() })
             val refresh = fields["grant_type"] == "refresh_token"
-            if (refresh) refreshCalls.incrementAndGet()
+            if (refresh) {
+                refreshCalls.incrementAndGet()
+                onRefresh?.invoke()
+            }
             if (!refresh) {
                 val digest = MessageDigest.getInstance("SHA-256").digest(fields.getValue("code_verifier").toByteArray())
                 check(Base64.getUrlEncoder().withoutPadding().encodeToString(digest) == challenge)
@@ -706,6 +782,7 @@ class RelayHttpTest(
                     headers.getFirst("Idempotency-Key"),
                     exchange.requestBody.bufferedReader().use { it.readText() },
                 )
+            onDownstream?.invoke()
             if (downstreamDelay > 0) Thread.sleep(downstreamDelay)
             if (rejectedCalls > 0) {
                 rejectedCalls--
@@ -792,7 +869,6 @@ class RelayHttpTest(
                 "bff.scopes" to { ALL_SCOPES.replace(' ', ',') },
                 "bff.access-token-audience" to { "user-service" },
                 "bff.post-logout-redirect-uri" to { "$ORIGIN/" },
-                "bff.session-lock-wait" to { "1500ms" },
             ).forEach { (name, supplier) -> registry.add(name) { supplier() } }
         }
 

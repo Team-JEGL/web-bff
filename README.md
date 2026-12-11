@@ -18,7 +18,6 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 | `BFF_CLIENT_ID` | OP에 등록된 client ID. 기본값 `web-bff` |
 | `BFF_USER_SERVICE_BASE_URL` | user-service의 HTTP(S) origin. 경로·쿼리 없이 지정 |
 | `BFF_SOCIAL_SERVICE_BASE_URL` | 선택. social-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `social.relationship:read`·`social.relationship:write`가 있어야 기동한다 |
-| `BFF_SESSION_LOCK_WAIT` | 선택. 같은 세션의 다른 요청이 세션 잠금을 쥐고 있을 때 기다리는 최대 시간. 기본 `2s`, 0~10초 |
 | `BFF_CONTENT_SERVICE_BASE_URL` | 선택. content-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `content.catalog:read`·`content.catalog:write`가 있어야 기동한다 |
 
 OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callback`을 등록한다.
@@ -62,9 +61,11 @@ Access Token 만료 30초 전 또는 최초 하위 401에서 토큰을 1회 갱�
 OP가 `invalid_grant`를 반환하거나 갱신한 JWT가 검증에 실패하면 세션을 폐기한다.
 전송 오류·타임아웃·OP 5xx에서는 세션을 유지하고 503 `DEPENDENCY_UNAVAILABLE`을 반환한다.
 갱신된 토큰이 하위 서비스에서 다시 거부되면 세션을 유지하고 401 `BFF_SESSION_REQUIRED`를 반환한다.
-Redis에서 같은 세션의 프로필·소셜·콘텐츠 요청과 로그아웃을 직렬화한다. 다른 요청이 세션을 처리 중이면
-`BFF_SESSION_LOCK_WAIT` 동안 기다린 뒤 잠금을 얻는다. 앞 요청이 저장한 갱신 토큰을 읽으므로 같은 Refresh Token으로 두 번 갱신하지 않는다.
-대기 시간이 끝나거나 Redis 오류가 나면 503을 반환한다.
+Redis에서 같은 세션의 프로필·소셜·콘텐츠 요청과 로그아웃을 직렬화한다. 다른 요청이 같은 세션을 처리 중이면
+기다리지 않고 즉시 503 `DEPENDENCY_UNAVAILABLE`을 반환한다. Redis 오류도 503이다.
+클라이언트는 이 503을 받으면 짧은 지연 뒤 다시 시도하거나, 같은 세션의 호출을 앞 응답을 받은 뒤 보내도록 직렬화한다.
+세션 잠금은 2분 임대이고, 토큰을 갱신하기 직전과 갱신한 토큰을 세션에 넣기 직전에 소유권을 확인하며 임대를 다시 2분으로 늘린다.
+그 사이 임대가 만료돼 소유권을 잃었으면 갱신하거나 저장하지 않고 503을 반환한다.
 
 ## 소셜 관계와 콘텐츠 카탈로그
 

@@ -16,12 +16,16 @@ import java.time.Instant
  * expiry or after a first downstream 401, and maps the outcome to the BFF Problems shared by all session routes.
  *
  * A `send` result of 503 without a body means the dependency failed; it becomes `DEPENDENCY_UNAVAILABLE`.
+ *
+ * A refresh happens only while this request still owns the session lock, and the rotated token is kept only if it
+ * still does afterwards; a lost lease answers 503 `DEPENDENCY_UNAVAILABLE` and leaves the stored session untouched.
  */
 @Component
 class SessionTokenRelay(
     private val clients: HttpSessionOAuth2AuthorizedClientRepository,
     private val refresh: ProfileTokenRefresh,
     private val problems: ProblemResponses,
+    private val lock: ProfileSessionLock,
 ) {
     fun relay(
         authentication: OAuth2AuthenticationToken,
@@ -85,10 +89,13 @@ class SessionTokenRelay(
         authentication: OAuth2AuthenticationToken,
         request: HttpServletRequest,
         response: HttpServletResponse,
-    ): OAuth2AuthorizedClient? =
-        refresh.rotate(client, authentication.name)?.also {
-            clients.saveAuthorizedClient(it, authentication, request, response)
-        }
+    ): OAuth2AuthorizedClient? {
+        if (!lock.renew(request)) throw ProfileRefreshUnavailable()
+        val rotated = refresh.rotate(client, authentication.name)
+        // Checked before invalid_grant too: a request that lost the lock must not end a session another request rotated.
+        if (!lock.renew(request)) throw ProfileRefreshUnavailable()
+        return rotated?.also { clients.saveAuthorizedClient(it, authentication, request, response) }
+    }
 
     private fun sessionRequired(
         request: HttpServletRequest,

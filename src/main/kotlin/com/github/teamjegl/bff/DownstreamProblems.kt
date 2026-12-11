@@ -48,10 +48,11 @@ private fun matches(
     pattern: Regex,
 ): Boolean = text(source.get(name), Int.MAX_VALUE)?.let(pattern::matches) == true
 
+// maxLength counts Unicode code points, as JSON Schema maxLength does, so a supplementary character counts once.
 private fun text(
     node: JsonNode?,
     maxLength: Int,
-): String? = node?.takeIf { it.isString }?.asString()?.takeIf { it.length <= maxLength }
+): String? = node?.takeIf { it.isString }?.asString()?.takeIf { it.codePointCount(0, it.length) <= maxLength }
 
 private fun fieldErrors(node: JsonNode?): Boolean =
     node is ArrayNode &&

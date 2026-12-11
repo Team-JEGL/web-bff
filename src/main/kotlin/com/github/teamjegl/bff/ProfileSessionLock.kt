@@ -3,7 +3,6 @@ package com.github.teamjegl.bff
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
-import org.springframework.beans.factory.annotation.Value
 import org.springframework.core.annotation.Order
 import org.springframework.dao.DataAccessException
 import org.springframework.data.redis.core.StringRedisTemplate
@@ -37,12 +36,7 @@ class ProfileSessionLock(
     private val cookies: DefaultCookieSerializer,
     private val redis: StringRedisTemplate,
     private val problems: ProblemResponses,
-    @Value("\${bff.session-lock-wait:2s}") private val wait: Duration,
 ) : OncePerRequestFilter() {
-    init {
-        require(!wait.isNegative && wait <= MAX_WAIT) { "bff.session-lock-wait must be between 0 and $MAX_WAIT" }
-    }
-
     override fun shouldNotFilter(request: HttpServletRequest): Boolean = !SESSION_TOKEN_REQUEST.matches(request)
 
     override fun doFilterInternal(
@@ -66,6 +60,7 @@ class ProfileSessionLock(
             problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
             return
         }
+        request.setAttribute(LEASE_ATTRIBUTE, Lease(key, owner))
         try {
             chain.doFilter(request, response)
         } finally {
@@ -77,40 +72,49 @@ class ProfileSessionLock(
         }
     }
 
-    // A request waits while another request of the same session holds the lock, so it loads the session only after the
-    // holder saved any rotated token and never refreshes the same refresh token twice. A Redis error ends the wait.
+    // An overlapping request of the same session fails at once instead of holding a servlet worker while it waits.
     private fun acquire(
         key: String,
         owner: String,
-    ): Boolean {
-        val deadline = System.nanoTime() + wait.toNanos()
-        while (true) {
-            val acquired =
-                try {
-                    redis.opsForValue().setIfAbsent(key, owner, LEASE) == true
-                } catch (_: DataAccessException) {
-                    return false
-                }
-            val remaining = deadline - System.nanoTime()
-            if (acquired || remaining <= 0) return acquired
-            try {
-                Thread.sleep(minOf(POLL.toNanos(), remaining) / NANOS_PER_MILLI + 1)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
+    ): Boolean =
+        try {
+            redis.opsForValue().setIfAbsent(key, owner, LEASE) == true
+        } catch (_: DataAccessException) {
+            false
+        }
+
+    /**
+     * Confirms that this request still owns its session lock and restarts the lease. The token relay calls it before
+     * spending the stored refresh token and before keeping a rotated one: once the lease has expired another request
+     * of the same session may hold the lock and the stored refresh token, so this request must neither refresh nor
+     * save. Returns false when the lease was lost, the request holds no lock, or Redis fails.
+     */
+    fun renew(request: HttpServletRequest): Boolean {
+        val lease = request.getAttribute(LEASE_ATTRIBUTE) as? Lease ?: return false
+        return try {
+            redis.execute(RENEW, listOf(lease.key), lease.owner, LEASE.toMillis().toString()) == 1L
+        } catch (_: DataAccessException) {
+            false
         }
     }
 
+    private data class Lease(
+        val key: String,
+        val owner: String,
+    )
+
     private companion object {
-        const val NANOS_PER_MILLI = 1_000_000L
-        val POLL: Duration = Duration.ofMillis(25)
-        val MAX_WAIT: Duration = Duration.ofSeconds(10)
+        val LEASE_ATTRIBUTE: String = ProfileSessionLock::class.java.name + ".lease"
         val SESSION_ID = Regex("[0-9a-f-]{36}")
         val LEASE: Duration = Duration.ofMinutes(2)
         val RELEASE =
             DefaultRedisScript(
                 "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                Long::class.javaObjectType,
+            )
+        val RENEW =
+            DefaultRedisScript(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
                 Long::class.javaObjectType,
             )
     }
