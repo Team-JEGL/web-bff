@@ -21,9 +21,11 @@ import java.util.UUID
 internal val SESSION_TOKEN_REQUEST =
     PathPatternRequestMatcher.withDefaults().run {
         OrRequestMatcher(
-            matcher(HttpMethod.GET, PROFILE_PATH),
-            matcher(HttpMethod.PATCH, PROFILE_PATH),
-            matcher(HttpMethod.POST, "/api/v1/auth/logout"),
+            listOf(
+                matcher(HttpMethod.GET, PROFILE_PATH),
+                matcher(HttpMethod.PATCH, PROFILE_PATH),
+                matcher(HttpMethod.POST, "/api/v1/auth/logout"),
+            ) + RELAY_ROUTES.map { it.matcher },
         )
     }
 

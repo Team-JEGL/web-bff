@@ -1,0 +1,632 @@
+package com.github.teamjegl.bff
+
+import com.nimbusds.jose.JWSAlgorithm
+import com.nimbusds.jose.JWSHeader
+import com.nimbusds.jose.JWSObject
+import com.nimbusds.jose.Payload
+import com.nimbusds.jose.crypto.RSASSASigner
+import com.nimbusds.jose.jwk.JWKSet
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
+import com.nimbusds.jwt.JWTClaimsSet
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import jakarta.servlet.http.Cookie
+import org.assertj.core.api.Assertions.assertThat
+import org.hamcrest.Matchers.matchesPattern
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.http.HttpMethod
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.ResultActions
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
+import org.testcontainers.containers.GenericContainer
+import org.testcontainers.junit.jupiter.Container
+import org.testcontainers.junit.jupiter.Testcontainers
+import org.testcontainers.utility.DockerImageName
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.Base64
+import java.util.Collections
+import java.util.Date
+import java.util.UUID
+
+/**
+ * Session-cookie routes to social-service and content-service. The issuer, social-service and content-service are
+ * local stubs; each stub records the requests it received so a test can prove what was (or was not) sent downstream.
+ */
+@SpringBootTest
+@AutoConfigureMockMvc
+@Testcontainers
+class RelayHttpTest(
+    @param:Autowired private val mvc: MockMvc,
+) {
+    @BeforeEach
+    fun reset() {
+        received.clear()
+        stub = null
+        accessScope = ALL_SCOPES
+        accessAudience = listOf("user-service", "social-service", "content-service")
+        rejectedCalls = 0
+    }
+
+    @Test
+    fun `social routes forward the session token with only contract query parameters`() {
+        val session = login()
+        val routes =
+            listOf(
+                Triple(HttpMethod.GET, "/api/v1/me/following", "state=ACTIVE&cursor=c1&limit=5"),
+                Triple(HttpMethod.PUT, "/api/v1/me/following/$OTHER", null),
+                Triple(HttpMethod.DELETE, "/api/v1/me/following/$OTHER", null),
+                Triple(HttpMethod.GET, "/api/v1/me/followers", "cursor=c1&limit=5"),
+                Triple(HttpMethod.DELETE, "/api/v1/me/followers/$OTHER", null),
+                Triple(HttpMethod.GET, "/api/v1/me/follow-requests", "cursor=c1&limit=5"),
+                Triple(HttpMethod.POST, "/api/v1/me/follow-requests/$OTHER/approval", null),
+                Triple(HttpMethod.DELETE, "/api/v1/me/follow-requests/$OTHER", null),
+                Triple(HttpMethod.GET, "/api/v1/me/relationships/$OTHER", null),
+                Triple(HttpMethod.GET, "/api/v1/me/blocks", "cursor=c1&limit=5"),
+                Triple(HttpMethod.PUT, "/api/v1/me/blocks/$OTHER", null),
+                Triple(HttpMethod.DELETE, "/api/v1/me/blocks/$OTHER", null),
+            )
+        for ((method, path, query) in routes) {
+            received.clear()
+            val call = session.request(method, path).param("userId", "ignored")
+            query?.split('&')?.forEach {
+                val (name, value) = it.split('=')
+                call.param(name, value)
+            }
+            val result = mvc.perform(call)
+            if (method == HttpMethod.DELETE) {
+                result.andExpect(status().isNoContent).andExpect(content().string(""))
+            } else {
+                result
+                    .andExpect(status().isOk)
+                    .andExpect(jsonPath("$.service").value("social"))
+                    .andExpect(jsonPath("$.accessToken").doesNotExist())
+            }
+            result
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().doesNotExist("Set-Cookie"))
+                .andExpect(header().doesNotExist("X-Internal"))
+            val sent = received.single()
+            assertThat(sent.service).isEqualTo("social")
+            assertThat(sent.method).isEqualTo(method.name())
+            assertThat(sent.path).isEqualTo(path)
+            assertThat(sent.query?.split('&').orEmpty()).containsExactlyInAnyOrderElementsOf(query?.split('&').orEmpty())
+            assertThat(sent.audience).contains("social-service")
+            assertThat(sent.forbiddenHeaders).isEmpty()
+        }
+    }
+
+    @Test
+    fun `content routes forward bodies preconditions and idempotency keys and return entity tags`() {
+        val session = login()
+        val key = "01a22161-fe80-7000-8000-00000000e001"
+        mvc
+            .perform(
+                session
+                    .request(HttpMethod.POST, "/api/v1/contents")
+                    .header("Idempotency-Key", key)
+                    .contentType("application/json")
+                    .content("""{"categoryKey":"movie","title":"Example"}"""),
+            ).andExpect(status().isCreated)
+            .andExpect(header().string("Location", "/api/v1/contents/$CONTENT"))
+            .andExpect(header().string("ETag", "\"1\""))
+            .andExpect(jsonPath("$.contentId").value(CONTENT))
+        received.single().let {
+            assertThat(it.path).isEqualTo("/api/v1/contents")
+            assertThat(it.body).isEqualTo("""{"categoryKey":"movie","title":"Example"}""")
+            assertThat(it.contentType).isEqualTo("application/json")
+            assertThat(it.idempotencyKey).isEqualTo(key)
+            assertThat(it.audience).contains("content-service")
+            assertThat(it.forbiddenHeaders).isEmpty()
+        }
+
+        received.clear()
+        mvc
+            .perform(session.request(HttpMethod.GET, "/api/v1/contents/$CONTENT"))
+            .andExpect(status().isOk)
+            .andExpect(header().string("ETag", "\"1\""))
+        assertThat(received.single().path).isEqualTo("/api/v1/contents/$CONTENT")
+
+        received.clear()
+        mvc
+            .perform(
+                session
+                    .request(HttpMethod.PATCH, "/api/v1/contents/$CONTENT")
+                    .header("If-Match", "\"1\"")
+                    .contentType("application/merge-patch+json")
+                    .content("""{"visibility":"PRIVATE"}"""),
+            ).andExpect(status().isOk)
+            .andExpect(header().string("ETag", "\"1\""))
+        received.single().let {
+            assertThat(it.method).isEqualTo("PATCH")
+            assertThat(it.ifMatch).isEqualTo("\"1\"")
+            assertThat(it.contentType).isEqualTo("application/merge-patch+json")
+            assertThat(it.body).isEqualTo("""{"visibility":"PRIVATE"}""")
+        }
+
+        received.clear()
+        mvc
+            .perform(
+                session
+                    .request(HttpMethod.GET, "/api/v1/categories")
+                    .param("parentKey", "movie")
+                    .param("page", "0")
+                    .param("size", "5"),
+            ).andExpect(status().isOk)
+        received.single().let {
+            assertThat(it.path).isEqualTo("/api/v1/categories")
+            assertThat(it.query?.split('&')).containsExactlyInAnyOrder("parentKey=movie", "page=0", "size=5")
+        }
+    }
+
+    @Test
+    fun `a session token without the route audience or scope is never sent downstream`() {
+        val cases =
+            listOf(
+                Triple(ALL_SCOPES.replace("social.relationship:read", ""), HttpMethod.GET, "/api/v1/me/following"),
+                Triple(ALL_SCOPES.replace("social.relationship:write", ""), HttpMethod.PUT, "/api/v1/me/blocks/$OTHER"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents/$CONTENT"),
+                Triple(ALL_SCOPES.replace("content.catalog:write", ""), HttpMethod.PATCH, "/api/v1/contents/$CONTENT"),
+            )
+        for ((scope, method, path) in cases) {
+            accessScope = scope
+            val session = login()
+            val call = session.request(method, path)
+            if (method == HttpMethod.PATCH) call.contentType("application/merge-patch+json").content("{}")
+            mvc.perform(call).expectProblem(403, "BFF_FORBIDDEN", path)
+        }
+        accessScope = ALL_SCOPES
+        accessAudience = listOf("user-service", "content-service")
+        login().let {
+            mvc
+                .perform(
+                    it.request(HttpMethod.GET, "/api/v1/me/blocks"),
+                ).expectProblem(403, "BFF_FORBIDDEN", "/api/v1/me/blocks")
+        }
+        assertThat(received).isEmpty()
+    }
+
+    @Test
+    fun `cookie routes keep session origin and CSRF checks before any downstream call`() {
+        val session = login()
+        val path = "/api/v1/me/following/$OTHER"
+        // Unsafe requests are checked for CSRF before authentication, as on the existing profile route.
+        mvc.perform(request(HttpMethod.PUT, path).header("Origin", ORIGIN)).expectProblem(403, "BFF_CSRF_INVALID", path)
+        mvc.perform(get("/api/v1/contents/$CONTENT")).expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/contents/$CONTENT")
+        mvc
+            .perform(request(HttpMethod.PUT, path).cookie(session.cookie).header("Origin", ORIGIN))
+            .expectProblem(403, "BFF_CSRF_INVALID", path)
+        mvc
+            .perform(request(HttpMethod.PUT, path).cookie(session.cookie).header("Origin", ORIGIN).header("X-CSRF-Token", "wrong"))
+            .expectProblem(403, "BFF_CSRF_INVALID", path)
+        mvc
+            .perform(
+                request(
+                    HttpMethod.PUT,
+                    path,
+                ).cookie(session.cookie).header("Origin", "https://evil.invalid").header("X-CSRF-Token", session.csrf),
+            ).expectProblem(403, "BFF_ORIGIN_NOT_ALLOWED", path)
+        assertThat(received).isEmpty()
+    }
+
+    @Test
+    fun `only contract user routes are exposed`() {
+        val session = login()
+        val hidden =
+            listOf(
+                HttpMethod.POST to "/api/v1/categories",
+                HttpMethod.PATCH to "/api/v1/categories/movie",
+                HttpMethod.GET to "/api/v1/content-reviews",
+                HttpMethod.POST to "/api/v1/contents/$CONTENT/review-decisions",
+                HttpMethod.GET to "/api/v1/me/mutes",
+                HttpMethod.GET to "/api/v1/me/groups",
+                HttpMethod.PATCH to "/api/v1/me/following/$OTHER",
+                HttpMethod.DELETE to "/api/v1/contents/$CONTENT",
+            )
+        for ((method, path) in hidden) {
+            mvc.perform(session.request(method, path)).andExpect(status().`is`(403)).andExpect(jsonPath("$.code").value("BFF_FORBIDDEN"))
+        }
+        assertThat(received).isEmpty()
+    }
+
+    @Test
+    fun `invalid identifiers and request bodies are rejected locally`() {
+        val session = login()
+        mvc
+            .perform(session.request(HttpMethod.PUT, "/api/v1/me/following/not-a-uuid"))
+            .expectProblem(400, "VALIDATION_FAILED", "/api/v1/me/following/not-a-uuid")
+        mvc
+            .perform(session.request(HttpMethod.GET, "/api/v1/contents/01A22161-FE80-7000-8000-00000000D001"))
+            .expectProblem(400, "VALIDATION_FAILED", "/api/v1/contents/01A22161-FE80-7000-8000-00000000D001")
+        mvc
+            .perform(session.request(HttpMethod.POST, "/api/v1/contents").contentType("text/plain").content("x"))
+            .expectProblem(415, "UNSUPPORTED_MEDIA_TYPE", "/api/v1/contents")
+        mvc
+            .perform(session.request(HttpMethod.PATCH, "/api/v1/contents/$CONTENT").contentType("application/merge-patch+json"))
+            .expectProblem(400, "VALIDATION_FAILED", "/api/v1/contents/$CONTENT")
+        mvc
+            .perform(
+                session
+                    .request(HttpMethod.POST, "/api/v1/contents")
+                    .contentType("application/json")
+                    .content("{\"title\":\"${"x".repeat(70_000)}\"}"),
+            ).expectProblem(400, "VALIDATION_FAILED", "/api/v1/contents")
+        assertThat(received).isEmpty()
+    }
+
+    @Test
+    fun `downstream client errors are reduced to contract Problem fields`() {
+        val session = login()
+        stub =
+            Stub(
+                404,
+                "application/problem+json",
+                """
+                {"type":"urn:team-jegl:problem:content-not-found","title":"Not Found","status":404,
+                "code":"CONTENT_NOT_FOUND","traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x",
+                "detail":"No content","exception":"org.hibernate.ObjectNotFoundException","stackTrace":["at db"],
+                "errors":[{"pointer":"/contentId","code":"NOT_FOUND","detail":"missing","rejectedValue":"secret"}]}
+                """.trimIndent(),
+            )
+        val result =
+            mvc
+                .perform(session.request(HttpMethod.GET, "/api/v1/contents/$CONTENT"))
+                .expectProblem(404, "CONTENT_NOT_FOUND", "/api/v1/contents/$CONTENT")
+                .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
+                .andExpect(jsonPath("$.detail").value("No content"))
+                .andExpect(jsonPath("$.errors[0].pointer").value("/contentId"))
+                .andReturn()
+                .response.contentAsString
+        assertThat(result).doesNotContain("exception", "stackTrace", "hibernate", "rejectedValue", "/internal/x")
+    }
+
+    @Test
+    fun `downstream server errors malformed responses and token echoes become a BFF dependency Problem`() {
+        val session = login()
+        val faults =
+            listOf(
+                Stub(
+                    500,
+                    "application/problem+json",
+                    """{"type":"urn:team-jegl:problem:internal-error","title":"Internal","status":500,"code":"INTERNAL_ERROR",""" +
+                        """"traceId":"0123456789abcdef0123456789abcdef","instance":"/x","detail":"SQLException: relation social.follow"}""",
+                ),
+                Stub(502, "text/html", "<html>bad gateway nginx</html>"),
+                Stub(200, "text/html", "<html>ok</html>"),
+                Stub(200, "application/json", "[1,2]"),
+                Stub(400, "application/problem+json", """{"title":"no code","status":400}"""),
+                Stub(302, "application/json", "{}"),
+                Stub(200, "application/json", ECHO_TOKEN),
+            )
+        for (fault in faults) {
+            stub = fault
+            val body =
+                mvc
+                    .perform(session.request(HttpMethod.GET, "/api/v1/me/relationships/$OTHER"))
+                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", "/api/v1/me/relationships/$OTHER")
+                    .andReturn()
+                    .response.contentAsString
+            assertThat(body).doesNotContain("SQLException", "nginx", "0123456789abcdef0123456789abcdef", "detail")
+        }
+    }
+
+    @Test
+    fun `a downstream 401 refreshes the session token once and retries`() {
+        val session = login()
+        rejectedCalls = 1
+        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).andExpect(status().isOk)
+        assertThat(received).hasSize(2)
+        assertThat(received[0].token).isNotEqualTo(received[1].token)
+
+        received.clear()
+        rejectedCalls = 2
+        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/me/blocks")
+        assertThat(received).hasSize(2)
+    }
+
+    private fun ResultActions.expectProblem(
+        statusCode: Int,
+        code: String,
+        path: String,
+    ): ResultActions =
+        andExpect(status().`is`(statusCode))
+            .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+            .andExpect(jsonPath("$.type").value("urn:team-jegl:problem:${code.lowercase().replace('_', '-')}"))
+            .andExpect(jsonPath("$.status").value(statusCode))
+            .andExpect(jsonPath("$.instance").value(path))
+            .andExpect(jsonPath("$.code").value(code))
+            .andExpect(jsonPath("$.traceId").value(matchesPattern("[0-9a-f]{32}")))
+            .andExpect(header().string("Cache-Control", "no-store"))
+
+    private class Session(
+        val cookie: Cookie,
+        val csrf: String,
+    ) {
+        fun request(
+            method: HttpMethod,
+            path: String,
+        ): MockHttpServletRequestBuilder =
+            MockMvcRequestBuilders.request(method, path).cookie(cookie).apply {
+                if (method != HttpMethod.GET) header("Origin", ORIGIN).header("X-CSRF-Token", csrf)
+            }
+    }
+
+    private fun login(): Session {
+        val start =
+            mvc
+                .perform(get("/api/v1/auth/login").param("returnTo", "/"))
+                .andExpect(status().isFound)
+                .andReturn()
+                .response
+        val anonymous = cookie(start.getHeader("Set-Cookie"))
+        val authorization = form(URI.create(requireNotNull(start.redirectedUrl)).rawQuery)
+        nonce = authorization.getValue("nonce")
+        challenge = authorization.getValue("code_challenge")
+        val signedIn =
+            cookie(
+                mvc
+                    .perform(
+                        get("/api/v1/auth/callback")
+                            .cookie(anonymous)
+                            .param("state", authorization.getValue("state"))
+                            .param("code", "mock-code"),
+                    ).andExpect(header().string("Location", "/"))
+                    .andReturn()
+                    .response
+                    .getHeader("Set-Cookie"),
+            )
+        val state =
+            mvc
+                .perform(get("/api/v1/session").cookie(signedIn))
+                .andReturn()
+                .response.contentAsString
+        return Session(signedIn, Regex("""csrfToken"\s*:\s*"([^"]+)"""").find(state)!!.groupValues[1])
+    }
+
+    private fun cookie(header: String?): Cookie = Cookie("__Host-session", requireNotNull(header).substringAfter('=').substringBefore(';'))
+
+    class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
+
+    private data class Stub(
+        val status: Int,
+        val type: String,
+        val body: String,
+    )
+
+    private data class Received(
+        val service: String,
+        val method: String,
+        val path: String,
+        val query: String?,
+        val token: String,
+        val audience: List<String>,
+        val forbiddenHeaders: List<String>,
+        val contentType: String?,
+        val ifMatch: String?,
+        val idempotencyKey: String?,
+        val body: String,
+    )
+
+    companion object {
+        private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
+        private const val OTHER = "01a22161-fe80-7000-8000-00000000a002"
+        private const val CONTENT = "01a22161-fe80-7000-8000-00000000d001"
+        private const val ORIGIN = "https://platform.invalid"
+        private const val ECHO_TOKEN = "ECHO_TOKEN"
+        private const val ALL_SCOPES =
+            "openid user.profile:read social.relationship:read social.relationship:write content.catalog:read content.catalog:write"
+
+        private val received: MutableList<Received> = Collections.synchronizedList(mutableListOf())
+
+        @Volatile
+        private var stub: Stub? = null
+
+        @Volatile
+        private var accessScope = ALL_SCOPES
+
+        @Volatile
+        private var accessAudience = listOf("user-service")
+
+        @Volatile
+        private var rejectedCalls = 0
+
+        @Volatile
+        private lateinit var nonce: String
+
+        @Volatile
+        private lateinit var challenge: String
+
+        private val signingKey = RSAKeyGenerator(2048).keyID("issuer").generate()
+        private val assertionKey = RSAKeyGenerator(2048).keyID("test-client").algorithm(JWSAlgorithm.RS256).generate()
+
+        @Container
+        @JvmField
+        val redis = RedisContainer().withExposedPorts(6379)
+
+        private val issuerServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val socialServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val contentServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val issuer = "http://127.0.0.1:${issuerServer.address.port}"
+        private val keyFile = Files.createTempFile("bff-relay-test", ".jwk")
+
+        init {
+            Files.writeString(keyFile, assertionKey.toJSONString())
+            issuerServer.createContext("/.well-known/openid-configuration") {
+                it.json(
+                    """
+                    {"issuer":"$issuer","authorization_endpoint":"$issuer/authorize","token_endpoint":"$issuer/token",
+                    "jwks_uri":"$issuer/jwks","revocation_endpoint":"$issuer/revoke","end_session_endpoint":"$issuer/end-session",
+                    "response_types_supported":["code"],"subject_types_supported":["public"],
+                    "id_token_signing_alg_values_supported":["RS256"]}
+                    """.trimIndent(),
+                )
+            }
+            issuerServer.createContext("/jwks") { it.json(JWKSet(signingKey.toPublicJWK()).toString()) }
+            issuerServer.createContext("/token", ::token)
+            socialServer.createContext("/") { downstream(it, "social") }
+            contentServer.createContext("/") { downstream(it, "content") }
+            listOf(issuerServer, socialServer, contentServer).forEach { it.start() }
+        }
+
+        private fun token(exchange: HttpExchange) {
+            val fields = form(exchange.requestBody.bufferedReader().use { it.readText() })
+            val refresh = fields["grant_type"] == "refresh_token"
+            if (!refresh) {
+                val digest = MessageDigest.getInstance("SHA-256").digest(fields.getValue("code_verifier").toByteArray())
+                check(Base64.getUrlEncoder().withoutPadding().encodeToString(digest) == challenge)
+            }
+            val id = if (refresh) null else signed(listOf("web-bff")) { claim("nonce", nonce).claim("sid", "issuer-sid") }
+            val access =
+                signed(accessAudience) {
+                    claim("client_id", "web-bff")
+                    claim("roles", listOf("USER"))
+                    claim("amr", listOf("pwd"))
+                    claim("sid", "issuer-sid")
+                    claim("scope", accessScope.split(' ').filter { s -> s.isNotBlank() }.joinToString(" "))
+                    jwtID(UUID.randomUUID().toString())
+                }
+            val refreshToken = "refresh-${UUID.randomUUID()}"
+            exchange.json(
+                """
+                {"access_token":"$access","refresh_token":"$refreshToken",${id?.let { "\"id_token\":\"$it\"," } ?: ""}
+                "scope":"${accessScope.trim()}","token_type":"Bearer","expires_in":900}
+                """.trimIndent(),
+            )
+        }
+
+        private fun downstream(
+            exchange: HttpExchange,
+            service: String,
+        ) {
+            val headers = exchange.requestHeaders
+            val bearer = headers.getFirst("Authorization").orEmpty().removePrefix("Bearer ")
+            val claims = runCatching { JWSObject.parse(bearer).payload.toJSONObject() }.getOrDefault(emptyMap())
+            val audience = (claims["aud"] as? List<*>)?.map { it.toString() } ?: listOfNotNull(claims["aud"]?.toString())
+            received +=
+                Received(
+                    service,
+                    exchange.requestMethod,
+                    exchange.requestURI.rawPath,
+                    exchange.requestURI.rawQuery,
+                    bearer,
+                    audience,
+                    listOf("Cookie", "Origin", "X-CSRF-Token", "Sec-Fetch-Site").filter { headers.containsKey(it) },
+                    headers.getFirst("Content-Type"),
+                    headers.getFirst("If-Match"),
+                    headers.getFirst("Idempotency-Key"),
+                    exchange.requestBody.bufferedReader().use { it.readText() },
+                )
+            if (rejectedCalls > 0) {
+                rejectedCalls--
+                return exchange.json("""{"code":"AUTH_UNAUTHENTICATED"}""", 401, "application/problem+json")
+            }
+            stub?.let {
+                return exchange.json(it.body.replace(ECHO_TOKEN, """{"leak":"$bearer"}"""), it.status, it.type)
+            }
+            exchange.responseHeaders.set("X-Internal", "pod-7")
+            exchange.responseHeaders.set("Set-Cookie", "upstream=hidden")
+            when {
+                exchange.requestMethod == "DELETE" -> {
+                    exchange.sendResponseHeaders(204, -1)
+                    exchange.close()
+                }
+
+                service == "content" && exchange.requestURI.rawPath.startsWith("/api/v1/contents") -> {
+                    exchange.responseHeaders.set("ETag", "\"1\"")
+                    val created = exchange.requestMethod == "POST"
+                    if (created) exchange.responseHeaders.set("Location", "/api/v1/contents/$CONTENT")
+                    exchange.json("""{"contentId":"$CONTENT","service":"content"}""", if (created) 201 else 200)
+                }
+
+                else -> {
+                    exchange.json("""{"service":"$service","owner":"$SUBJECT"}""")
+                }
+            }
+        }
+
+        private fun signed(
+            audience: List<String>,
+            claims: JWTClaimsSet.Builder.() -> JWTClaimsSet.Builder,
+        ): String {
+            val now = Instant.now()
+            val payload =
+                JWTClaimsSet
+                    .Builder()
+                    .issuer(issuer)
+                    .subject(SUBJECT)
+                    .issueTime(Date.from(now))
+                    .expirationTime(Date.from(now.plusSeconds(900)))
+                    .claims()
+                    .build()
+            val jws =
+                JWSObject(
+                    JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signingKey.keyID).build(),
+                    Payload(payload.toJSONObject() + ("aud" to audience)),
+                )
+            jws.sign(RSASSASigner(signingKey))
+            return jws.serialize()
+        }
+
+        private fun form(data: String): Map<String, String> =
+            data.split('&').associate {
+                val (name, value) = it.split('=', limit = 2)
+                name to URLDecoder.decode(value, Charsets.UTF_8)
+            }
+
+        private fun HttpExchange.json(
+            body: String,
+            status: Int = 200,
+            mediaType: String = "application/json",
+        ) {
+            val bytes = body.toByteArray()
+            responseHeaders.set("Content-Type", mediaType)
+            sendResponseHeaders(status, bytes.size.toLong())
+            responseBody.use { it.write(bytes) }
+        }
+
+        @JvmStatic
+        @DynamicPropertySource
+        fun properties(registry: DynamicPropertyRegistry) {
+            mapOf(
+                "spring.data.redis.host" to { redis.host },
+                "spring.data.redis.port" to { redis.firstMappedPort },
+                "bff.issuer" to { issuer },
+                "bff.user-service-base-url" to { issuer },
+                "bff.social-service-base-url" to { "http://127.0.0.1:${socialServer.address.port}" },
+                "bff.content-service-base-url" to { "http://127.0.0.1:${contentServer.address.port}" },
+                "bff.signing-jwk" to { keyFile.toString() },
+                "bff.browser-origin" to { ORIGIN },
+                "bff.session-lifetime" to { "8h" },
+                "bff.idle-timeout" to { "30m" },
+                "bff.scopes" to { ALL_SCOPES.replace(' ', ',') },
+                "bff.access-token-audience" to { "user-service" },
+                "bff.post-logout-redirect-uri" to { "$ORIGIN/" },
+            ).forEach { (name, supplier) -> registry.add(name) { supplier() } }
+        }
+
+        @JvmStatic
+        @AfterAll
+        fun stopServers() {
+            listOf(issuerServer, socialServer, contentServer).forEach { it.stop(0) }
+            Files.deleteIfExists(keyFile)
+        }
+    }
+}
