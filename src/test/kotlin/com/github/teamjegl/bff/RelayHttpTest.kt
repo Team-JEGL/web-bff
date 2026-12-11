@@ -86,7 +86,7 @@ class RelayHttpTest(
             )
         for ((method, path, query) in routes) {
             received.clear()
-            val call = session.request(method, path).param("userId", "ignored")
+            val call = session.request(method, path).param("userId", "ignored").header("Authorization", "Bearer browser")
             query?.split('&')?.forEach {
                 val (name, value) = it.split('=')
                 call.param(name, value)
@@ -111,6 +111,7 @@ class RelayHttpTest(
             assertThat(sent.query?.split('&').orEmpty()).containsExactlyInAnyOrderElementsOf(query?.split('&').orEmpty())
             assertThat(sent.audience).contains("social-service")
             assertThat(sent.forbiddenHeaders).isEmpty()
+            assertThat(sent.token).isNotEqualTo("browser").startsWith("ey")
         }
     }
 
@@ -337,8 +338,17 @@ class RelayHttpTest(
         assertThat(received[0].token).isNotEqualTo(received[1].token)
 
         received.clear()
+        accessScope = ALL_SCOPES.replace("social.relationship:read", "")
+        rejectedCalls = 1
+        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).expectProblem(403, "BFF_FORBIDDEN", "/api/v1/me/blocks")
+        assertThat(received).hasSize(1)
+
+        received.clear()
+        accessScope = ALL_SCOPES
+        val fresh = login()
+        received.clear()
         rejectedCalls = 2
-        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/me/blocks")
+        mvc.perform(fresh.request(HttpMethod.GET, "/api/v1/me/blocks")).expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/me/blocks")
         assertThat(received).hasSize(2)
     }
 
