@@ -46,6 +46,10 @@ import java.util.Base64
 import java.util.Collections
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Session-cookie routes to social-service and content-service. The issuer, social-service and content-service are
@@ -64,6 +68,9 @@ class RelayHttpTest(
         accessScope = ALL_SCOPES
         accessAudience = listOf("user-service", "social-service", "content-service")
         rejectedCalls = 0
+        accessExpiresIn = 900
+        downstreamDelay = 0
+        refreshCalls.set(0)
     }
 
     @Test
@@ -249,6 +256,54 @@ class RelayHttpTest(
     }
 
     @Test
+    fun `path variants are rejected or resolve only to a contract route`() {
+        val session = login()
+        val upper = OTHER.uppercase()
+        val variants =
+            listOf(
+                "/API/v1/me/blocks",
+                "/api/v1/ME/blocks",
+                "/api/v1/me/Blocks/$OTHER",
+                "/api/v1/me/blocks/$upper",
+                "/api/v1/me/blocks/",
+                "/api/v1/me/blocks/$OTHER/",
+                "/api/v1/contents/",
+                "/api/v1/me/%62locks",
+                "/api/v1/me/blocks%2F$OTHER",
+                "/api/v1/me/blocks/%2e%2e/following",
+                "/api/v1/me/blocks/$OTHER%2F..%2F..%2Fadmin",
+                "/api/v1/me/blocks/../following",
+                "/api/v1/me/following/..",
+                "/api/v1/me/blocks/%2E%2E",
+                "/api/v1/me/blocks/$OTHER;jsessionid=x",
+                "/api/v1/me//blocks",
+                "/api/v1/categories/../content-reviews",
+                "/api/v1/contents/$CONTENT/../../categories",
+            )
+        val allowed = setOf("/api/v1/me/blocks")
+        for (path in variants) {
+            received.clear()
+            val status =
+                mvc
+                    .perform(MockMvcRequestBuilders.get(URI.create(path)).cookie(session.cookie))
+                    .andReturn()
+                    .response.status
+            val sent = received.map { it.path }
+            assertThat(sent).describedAs(path).allMatch { it in allowed }
+            // Case and trailing-slash variants match no route (403); the firewall rejects encoded slashes, dot segments,
+            // matrix parameters and empty segments (400). An encoded unreserved letter decodes to the same contract route.
+            val expected =
+                when {
+                    path == "/api/v1/me/%62locks" -> 200
+                    path.contains('%') || path.contains("..") || path.contains(';') || path.contains("//") -> 400
+                    else -> 403
+                }
+            assertThat(status).describedAs(path).isEqualTo(expected)
+            if (expected != 200) assertThat(sent).describedAs(path).isEmpty()
+        }
+    }
+
+    @Test
     fun `invalid identifiers and request bodies are rejected locally`() {
         val session = login()
         mvc
@@ -284,7 +339,7 @@ class RelayHttpTest(
                 {"type":"urn:team-jegl:problem:content-not-found","title":"Not Found","status":404,
                 "code":"CONTENT_NOT_FOUND","traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x",
                 "detail":"No content","exception":"org.hibernate.ObjectNotFoundException","stackTrace":["at db"],
-                "errors":[{"pointer":"/contentId","code":"NOT_FOUND","detail":"missing","rejectedValue":"secret"}]}
+                "errors":[{"pointer":"/contentId","code":"NOT_FOUND","detail":"missing"}]}
                 """.trimIndent(),
             )
         val result =
@@ -294,9 +349,55 @@ class RelayHttpTest(
                 .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
                 .andExpect(jsonPath("$.detail").value("No content"))
                 .andExpect(jsonPath("$.errors[0].pointer").value("/contentId"))
+                .andExpect(jsonPath("$.errors[0].detail").value("missing"))
                 .andReturn()
                 .response.contentAsString
-        assertThat(result).doesNotContain("exception", "stackTrace", "hibernate", "rejectedValue", "/internal/x")
+        assertThat(result).doesNotContain("exception", "stackTrace", "hibernate", "/internal/x")
+    }
+
+    @Test
+    fun `client error Problems with non-contract member types or nested data become a BFF dependency Problem`() {
+        val session = login()
+        val base =
+            """"type":"urn:team-jegl:problem:validation-failed","title":"Bad Request","status":400,""" +
+                """"code":"VALIDATION_FAILED","traceId":"0123456789abcdef0123456789abcdef","instance":"/api/v1/contents""""
+        val invalid =
+            listOf(
+                """"detail":{"sql":"select * from content","host":"db-1"}""",
+                """"detail":["SQLException","at db"]""",
+                """"detail":"${"x".repeat(2001)}"""",
+                """"errors":{"pointer":"/title","code":"REQUIRED"}""",
+                """"errors":[]""",
+                """"errors":["SQLException at db"]""",
+                """"errors":[{"pointer":"/title","code":"REQUIRED","rejectedValue":"internal-secret"}]""",
+                """"errors":[{"pointer":"/title","code":"REQUIRED","detail":{"stack":["at db"]}}]""",
+                """"errors":[{"pointer":{"internal":"/title"},"code":"REQUIRED"}]""",
+                """"errors":[{"pointer":"/title","code":["REQUIRED"]}]""",
+                """"errors":[{"pointer":"/title"}]""",
+                """"errors":[{"pointer":"/title","code":"REQUIRED","detail":"${"x".repeat(501)}"}]""",
+                """"title":{"internal":"Bad Request"}""",
+                """"status":"400"""",
+            )
+        for (member in invalid) {
+            val json =
+                if (member.startsWith(""""title"""") || member.startsWith(""""status"""")) {
+                    "{" + base.replace(Regex(""""${member.substringBefore(':').trim('"')}":("[^"]*"|\d+),"""), "") + ",$member}"
+                } else {
+                    "{$base,$member}"
+                }
+            stub = Stub(400, "application/problem+json", json)
+            val body =
+                mvc
+                    .perform(
+                        session
+                            .request(HttpMethod.POST, "/api/v1/contents")
+                            .contentType("application/json")
+                            .content("{}"),
+                    ).expectProblem(503, "DEPENDENCY_UNAVAILABLE", "/api/v1/contents")
+                    .andReturn()
+                    .response.contentAsString
+            assertThat(body).describedAs(member).doesNotContain("SQLException", "internal", "db-1", "stack", "REQUIRED", "detail")
+        }
     }
 
     @Test
@@ -351,6 +452,58 @@ class RelayHttpTest(
         mvc.perform(fresh.request(HttpMethod.GET, "/api/v1/me/blocks")).expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/me/blocks")
         assertThat(received).hasSize(2)
     }
+
+    @Test
+    fun `overlapping requests of one session wait for the lock and refresh the token only once`() {
+        accessExpiresIn = 1
+        val session = login()
+        downstreamDelay = 400
+        val statuses = concurrently(session, 3)
+        assertThat(statuses).containsOnly(200)
+        assertThat(refreshCalls.get()).isEqualTo(1)
+        assertThat(received).hasSize(3)
+        assertThat(received.map { it.token }.toSet()).hasSize(1)
+    }
+
+    @Test
+    fun `a request still waiting when the lock wait ends answers 503`() {
+        val session = login()
+        downstreamDelay = 2500
+        val statuses = concurrently(session, 2)
+        assertThat(statuses).containsExactlyInAnyOrder(200, 503)
+        assertThat(received).hasSize(1)
+    }
+
+    private fun concurrently(
+        session: Session,
+        count: Int,
+    ): List<Int> =
+        Executors.newFixedThreadPool(count).use { executor ->
+            val first =
+                executor.submit(
+                    Callable {
+                        mvc
+                            .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
+                            .andReturn()
+                            .response.status
+                    },
+                )
+            // Let the first request take the session lock before the others arrive.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (received.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+            val others =
+                (2..count).map {
+                    executor.submit(
+                        Callable {
+                            mvc
+                                .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
+                                .andReturn()
+                                .response.status
+                        },
+                    )
+                }
+            (listOf(first) + others).map { it.get(10, TimeUnit.SECONDS) }
+        }
 
     private fun ResultActions.expectProblem(
         statusCode: Int,
@@ -459,6 +612,14 @@ class RelayHttpTest(
         private var rejectedCalls = 0
 
         @Volatile
+        private var accessExpiresIn = 900
+
+        @Volatile
+        private var downstreamDelay = 0L
+
+        private val refreshCalls = AtomicInteger()
+
+        @Volatile
         private lateinit var nonce: String
 
         @Volatile
@@ -499,6 +660,7 @@ class RelayHttpTest(
         private fun token(exchange: HttpExchange) {
             val fields = form(exchange.requestBody.bufferedReader().use { it.readText() })
             val refresh = fields["grant_type"] == "refresh_token"
+            if (refresh) refreshCalls.incrementAndGet()
             if (!refresh) {
                 val digest = MessageDigest.getInstance("SHA-256").digest(fields.getValue("code_verifier").toByteArray())
                 check(Base64.getUrlEncoder().withoutPadding().encodeToString(digest) == challenge)
@@ -517,7 +679,7 @@ class RelayHttpTest(
             exchange.json(
                 """
                 {"access_token":"$access","refresh_token":"$refreshToken",${id?.let { "\"id_token\":\"$it\"," } ?: ""}
-                "scope":"${accessScope.trim()}","token_type":"Bearer","expires_in":900}
+                "scope":"${accessScope.trim()}","token_type":"Bearer","expires_in":${if (refresh) 900 else accessExpiresIn}}
                 """.trimIndent(),
             )
         }
@@ -544,6 +706,7 @@ class RelayHttpTest(
                     headers.getFirst("Idempotency-Key"),
                     exchange.requestBody.bufferedReader().use { it.readText() },
                 )
+            if (downstreamDelay > 0) Thread.sleep(downstreamDelay)
             if (rejectedCalls > 0) {
                 rejectedCalls--
                 return exchange.json("""{"code":"AUTH_UNAUTHENTICATED"}""", 401, "application/problem+json")
@@ -629,6 +792,7 @@ class RelayHttpTest(
                 "bff.scopes" to { ALL_SCOPES.replace(' ', ',') },
                 "bff.access-token-audience" to { "user-service" },
                 "bff.post-logout-redirect-uri" to { "$ORIGIN/" },
+                "bff.session-lock-wait" to { "1500ms" },
             ).forEach { (name, supplier) -> registry.add(name) { supplier() } }
         }
 

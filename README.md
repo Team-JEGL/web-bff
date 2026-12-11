@@ -18,6 +18,7 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 | `BFF_CLIENT_ID` | OP에 등록된 client ID. 기본값 `web-bff` |
 | `BFF_USER_SERVICE_BASE_URL` | user-service의 HTTP(S) origin. 경로·쿼리 없이 지정 |
 | `BFF_SOCIAL_SERVICE_BASE_URL` | 선택. social-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `social.relationship:read`·`social.relationship:write`가 있어야 기동한다 |
+| `BFF_SESSION_LOCK_WAIT` | 선택. 같은 세션의 다른 요청이 세션 잠금을 쥐고 있을 때 기다리는 최대 시간. 기본 `2s`, 0~10초 |
 | `BFF_CONTENT_SERVICE_BASE_URL` | 선택. content-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `content.catalog:read`·`content.catalog:write`가 있어야 기동한다 |
 
 OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callback`을 등록한다.
@@ -61,7 +62,9 @@ Access Token 만료 30초 전 또는 최초 하위 401에서 토큰을 1회 갱�
 OP가 `invalid_grant`를 반환하거나 갱신한 JWT가 검증에 실패하면 세션을 폐기한다.
 전송 오류·타임아웃·OP 5xx에서는 세션을 유지하고 503 `DEPENDENCY_UNAVAILABLE`을 반환한다.
 갱신된 토큰이 하위 서비스에서 다시 거부되면 세션을 유지하고 401 `BFF_SESSION_REQUIRED`를 반환한다.
-Redis에서 같은 세션의 프로필 요청과 로그아웃을 직렬화한다. 다른 요청이 세션을 처리 중이면 503을 반환한다.
+Redis에서 같은 세션의 프로필·소셜·콘텐츠 요청과 로그아웃을 직렬화한다. 다른 요청이 세션을 처리 중이면
+`BFF_SESSION_LOCK_WAIT` 동안 기다린 뒤 잠금을 얻는다. 앞 요청이 저장한 갱신 토큰을 읽으므로 같은 Refresh Token으로 두 번 갱신하지 않는다.
+대기 시간이 끝나거나 Redis 오류가 나면 503을 반환한다.
 
 ## 소셜 관계와 콘텐츠 카탈로그
 
@@ -83,7 +86,8 @@ BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경
 경로 변수(`userId`, `contentId`)는 소문자 UUID v7이어야 하고, 계약에 있는 쿼리 파라미터와 헤더만 전달한다.
 상태 변경 요청에는 프로필과 같은 Origin·`X-CSRF-Token` 검사를 적용한다. 쿠키나 CSRF 헤더는 하위로 보내지 않는다.
 성공 응답은 JSON 객체만 전달하고 `ETag`와 content-service의 `Location`만 넘긴다.
-하위 4xx는 계약 Problem 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`, `detail`, `errors`)만 남긴다.
+하위 4xx는 계약 Problem 스키마로 검사한다. 필드 타입·형식·길이가 맞고 `errors` 항목이 정확히 FieldError(`pointer`, `code`, `detail`)일 때만
+계약 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`, `detail`, `errors`)를 전달하고, 확장 필드는 버린다. 맞지 않으면 503이다.
 5xx, 형식이 맞지 않는 응답, 세션 토큰이 섞인 응답, 연결 실패는 하위 세부 정보 없이 503 `DEPENDENCY_UNAVAILABLE`로 반환한다.
 base URL을 지정하지 않은 서비스의 경로도 503을 반환한다. 토큰 갱신, 401 재시도와 세션 직렬화는 프로필 경로와 같다.
 관리자 경로(카테고리 관리, 검수)와 데스크톱 Bearer 경로는 열지 않는다.

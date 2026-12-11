@@ -3,6 +3,7 @@ package com.github.teamjegl.bff
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.core.annotation.Order
 import org.springframework.dao.DataAccessException
 import org.springframework.data.redis.core.StringRedisTemplate
@@ -36,7 +37,12 @@ class ProfileSessionLock(
     private val cookies: DefaultCookieSerializer,
     private val redis: StringRedisTemplate,
     private val problems: ProblemResponses,
+    @Value("\${bff.session-lock-wait:2s}") private val wait: Duration,
 ) : OncePerRequestFilter() {
+    init {
+        require(!wait.isNegative && wait <= MAX_WAIT) { "bff.session-lock-wait must be between 0 and $MAX_WAIT" }
+    }
+
     override fun shouldNotFilter(request: HttpServletRequest): Boolean = !SESSION_TOKEN_REQUEST.matches(request)
 
     override fun doFilterInternal(
@@ -56,13 +62,7 @@ class ProfileSessionLock(
         }
         val key = "web-bff:profile-lock:${sessions.single()}"
         val owner = UUID.randomUUID().toString()
-        val acquired =
-            try {
-                redis.opsForValue().setIfAbsent(key, owner, LEASE) == true
-            } catch (_: DataAccessException) {
-                false
-            }
-        if (!acquired) {
+        if (!acquire(key, owner)) {
             problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
             return
         }
@@ -77,7 +77,35 @@ class ProfileSessionLock(
         }
     }
 
+    // A request waits while another request of the same session holds the lock, so it loads the session only after the
+    // holder saved any rotated token and never refreshes the same refresh token twice. A Redis error ends the wait.
+    private fun acquire(
+        key: String,
+        owner: String,
+    ): Boolean {
+        val deadline = System.nanoTime() + wait.toNanos()
+        while (true) {
+            val acquired =
+                try {
+                    redis.opsForValue().setIfAbsent(key, owner, LEASE) == true
+                } catch (_: DataAccessException) {
+                    return false
+                }
+            val remaining = deadline - System.nanoTime()
+            if (acquired || remaining <= 0) return acquired
+            try {
+                Thread.sleep(minOf(POLL.toNanos(), remaining) / NANOS_PER_MILLI + 1)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+    }
+
     private companion object {
+        const val NANOS_PER_MILLI = 1_000_000L
+        val POLL: Duration = Duration.ofMillis(25)
+        val MAX_WAIT: Duration = Duration.ofSeconds(10)
         val SESSION_ID = Regex("[0-9a-f-]{36}")
         val LEASE: Duration = Duration.ofMinutes(2)
         val RELEASE =
