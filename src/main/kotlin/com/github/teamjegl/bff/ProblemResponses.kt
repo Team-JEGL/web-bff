@@ -20,6 +20,7 @@ class ProblemResponses(
         response: HttpServletResponse,
         status: HttpStatus,
         code: String,
+        reason: String? = null,
     ) {
         val traceId = UUID.randomUUID().toString().replace("-", "")
         response.status = status.value()
@@ -35,6 +36,10 @@ class ProblemResponses(
                 "traceId" to traceId,
             ),
         )
-        log.info("BFF request rejected: code={} traceId={}", code, traceId)
+        if (reason == null) {
+            log.info("BFF request rejected: code={} traceId={}", code, traceId)
+        } else {
+            log.info("BFF request rejected: code={} traceId={} reason={}", code, traceId, reason)
+        }
     }
 }

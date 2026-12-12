@@ -10,17 +10,25 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import jakarta.servlet.Filter
 import jakarta.servlet.http.Cookie
+import jakarta.servlet.http.HttpServletResponse
 import org.assertj.core.api.Assertions.assertThat
 import org.hamcrest.Matchers.matchesPattern
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.http.HttpMethod
+import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity
+import org.springframework.security.web.util.OnCommittedResponseWrapper
+import org.springframework.session.web.http.SessionRepositoryFilter
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
@@ -33,6 +41,9 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
+import org.springframework.test.web.servlet.setup.DefaultMockMvcBuilder
+import org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup
+import org.springframework.web.context.WebApplicationContext
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
@@ -489,7 +500,51 @@ class RelayHttpTest(
     }
 
     @Test
-    fun `overlapping requests of one session answer 503 at once and the token is refreshed only once`() {
+    fun `a follow sent as soon as the first response commits succeeds`(
+        @Autowired context: WebApplicationContext,
+        @Autowired lock: ProfileSessionLock,
+        @Autowired springSession: SessionRepositoryFilter<*>,
+    ) {
+        accessExpiresIn = 1
+        val session = login()
+        val path = "/api/v1/me/following/$OTHER"
+        var nextStatus: Int? = null
+        val atCommit =
+            Filter { request, response, chain ->
+                val probe =
+                    object : OnCommittedResponseWrapper(response as HttpServletResponse) {
+                        // Start the next request at the servlet commit boundary, before the first filter chain unwinds.
+                        override fun onResponseCommitted() {
+                            Executors.newSingleThreadExecutor().use { executor ->
+                                nextStatus =
+                                    executor
+                                        .submit<Int> {
+                                            mvc
+                                                .perform(session.request(HttpMethod.PUT, path))
+                                                .andReturn()
+                                                .response.status
+                                        }.get(5, TimeUnit.SECONDS)
+                            }
+                        }
+                    }
+                chain.doFilter(request, probe)
+            }
+        val builder = webAppContextSetup(context)
+        builder.addFilters<DefaultMockMvcBuilder>(atCommit, lock, springSession)
+        builder.apply<DefaultMockMvcBuilder>(springSecurity())
+        builder
+            .build()
+            .perform(session.request(HttpMethod.PUT, path))
+            .andExpect(status().isOk)
+
+        assertThat(nextStatus).isEqualTo(200)
+        assertThat(refreshCalls.get()).isEqualTo(1)
+        assertThat(received.map { it.token }.distinct()).hasSize(1)
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension::class)
+    fun `overlapping requests of one session answer 503 at once and the token is refreshed only once`(output: CapturedOutput) {
         accessExpiresIn = 1
         val session = login()
         downstreamDelay = 1500
@@ -499,6 +554,7 @@ class RelayHttpTest(
         assertThat(results.drop(1).map { it.second }).allMatch { it < 1000 }
         assertThat(refreshCalls.get()).isEqualTo(1)
         assertThat(received).hasSize(1)
+        assertThat(output.all).contains("reason=SESSION_LOCK_BUSY").doesNotContain(session.cookie.value)
     }
 
     @Test
