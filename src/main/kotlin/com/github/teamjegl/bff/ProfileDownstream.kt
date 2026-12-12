@@ -97,7 +97,7 @@ class ProfileDownstream(
     ): ResponseEntity<ByteArray> {
         val status = response.statusCode
         val success = status == HttpStatus.OK
-        val body = if (success) profileFields(source) else problemFields(source, status.value()) ?: return unavailable()
+        val body = if (success) profileFields(source) else contractProblem(source, status.value(), PROFILE_PATH) ?: return unavailable()
         val json = mapper.writeValueAsString(body)
         val etag = response.headers.getFirst(HttpHeaders.ETAG)
         if (secrets.any { secret -> json.contains(secret) || etag?.contains(secret) == true }) return unavailable()
@@ -115,33 +115,10 @@ class ProfileDownstream(
             (get("growth") as? ObjectNode)?.retain(listOf("level", "totalExperience"))
         }
 
-    private fun problemFields(
-        source: ObjectNode,
-        status: Int,
-    ): ObjectNode? {
-        val valid =
-            source.path("status").isIntegralNumber &&
-                source.path("status").asInt() == status &&
-                listOf("type", "title", "instance", "code", "traceId").all { source.path(it).isTextual } &&
-                TYPE.matches(source.path("type").asString()) &&
-                CODE.matches(source.path("code").asString()) &&
-                TRACE.matches(source.path("traceId").asString()) &&
-                source.path("title").asString().isNotBlank()
-        if (!valid) return null
-        return source.retain(PROBLEM_FIELDS).apply {
-            put("instance", PROFILE_PATH)
-            get("errors")?.filterIsInstance<ObjectNode>()?.forEach { it.retain(listOf("pointer", "code", "detail")) }
-        }
-    }
-
     private fun unavailable(): ResponseEntity<ByteArray> = ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build()
 
     private companion object {
         const val MAX_RESPONSE_BYTES = 64 * 1024
-        val TYPE = Regex("^urn:team-jegl:problem:[a-z0-9]+(-[a-z0-9]+)+$")
-        val CODE = Regex("^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")
-        val TRACE = Regex("^[0-9a-f]{32}$")
-        val PROBLEM_FIELDS = listOf("type", "title", "status", "instance", "code", "traceId", "detail", "errors")
         val PROFILE_FIELDS =
             listOf(
                 "userId",
