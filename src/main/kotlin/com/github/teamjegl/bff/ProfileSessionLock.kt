@@ -3,6 +3,7 @@ package com.github.teamjegl.bff
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import jakarta.servlet.http.HttpServletResponse.SC_FOUND
 import org.springframework.core.annotation.Order
 import org.springframework.dao.DataAccessException
 import org.springframework.data.redis.core.StringRedisTemplate
@@ -15,6 +16,7 @@ import org.springframework.session.web.http.DefaultCookieSerializer
 import org.springframework.session.web.http.SessionRepositoryFilter
 import org.springframework.stereotype.Component
 import org.springframework.web.filter.OncePerRequestFilter
+import org.springframework.web.util.ContentCachingResponseWrapper
 import java.time.Duration
 import java.util.UUID
 
@@ -56,32 +58,32 @@ class ProfileSessionLock(
         }
         val key = "web-bff:profile-lock:${sessions.single()}"
         val owner = UUID.randomUUID().toString()
-        if (!acquire(key, owner)) {
-            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+        val acquired =
+            try {
+                redis.opsForValue().setIfAbsent(key, owner, LEASE)
+            } catch (_: DataAccessException) {
+                null
+            }
+        // An overlapping request fails at once without holding a servlet worker while it waits.
+        if (acquired != true) {
+            val reason = if (acquired == false) "SESSION_LOCK_BUSY" else null
+            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", reason)
             return
         }
         request.setAttribute(LEASE_ATTRIBUTE, Lease(key, owner))
+        val buffered = SessionLockResponse(response)
         try {
-            chain.doFilter(request, response)
+            // Spring Session runs inside this filter and saves in its finally block before returning.
+            chain.doFilter(request, buffered)
         } finally {
             try {
                 redis.execute(RELEASE, listOf(key), owner)
             } catch (_: DataAccessException) {
-                // The lease releases the reservation even when Redis is temporarily unreachable.
+                // The lease expires even when Redis is temporarily unreachable.
             }
         }
+        buffered.finish()
     }
-
-    // An overlapping request of the same session fails at once instead of holding a servlet worker while it waits.
-    private fun acquire(
-        key: String,
-        owner: String,
-    ): Boolean =
-        try {
-            redis.opsForValue().setIfAbsent(key, owner, LEASE) == true
-        } catch (_: DataAccessException) {
-            false
-        }
 
     /**
      * Confirms that this request still owns its session lock and restarts the lease. The token relay calls it before
@@ -117,5 +119,54 @@ class ProfileSessionLock(
                 "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
                 Long::class.javaObjectType,
             )
+    }
+}
+
+// Locked routes return synchronous, bounded responses. Buffer writes and defer servlet operations that commit
+// directly so Spring Session can finish saving and the lock can be released before the container sends anything.
+private class SessionLockResponse(
+    private val delegate: HttpServletResponse,
+) : ContentCachingResponseWrapper(delegate) {
+    private var commit: (() -> Unit)? = null
+
+    override fun sendError(status: Int) {
+        commit = { delegate.sendError(status) }
+        setStatus(status)
+    }
+
+    override fun sendError(
+        status: Int,
+        message: String,
+    ) {
+        commit = { delegate.sendError(status, message) }
+        setStatus(status)
+    }
+
+    override fun sendRedirect(location: String) = sendRedirect(location, SC_FOUND, true)
+
+    override fun sendRedirect(
+        location: String,
+        status: Int,
+    ) = sendRedirect(location, status, true)
+
+    override fun sendRedirect(
+        location: String,
+        clearBuffer: Boolean,
+    ) = sendRedirect(location, SC_FOUND, clearBuffer)
+
+    override fun sendRedirect(
+        location: String,
+        status: Int,
+        clearBuffer: Boolean,
+    ) {
+        commit = {
+            if (!clearBuffer) copyBodyToResponse(false)
+            delegate.sendRedirect(location, status, clearBuffer)
+        }
+        setStatus(status)
+    }
+
+    fun finish() {
+        commit?.invoke() ?: copyBodyToResponse()
     }
 }
