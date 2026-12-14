@@ -24,6 +24,8 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.system.CapturedOutput
@@ -84,6 +86,9 @@ class SessionHttpTest(
 
     @MockitoSpyBean
     private lateinit var authorizedClients: HttpSessionOAuth2AuthorizedClientRepository
+
+    @MockitoSpyBean
+    private lateinit var sessionLock: ProfileSessionLock
 
     @Test
     fun `anonymous session sets a secure cookie and exposes a CSRF token`() {
@@ -456,6 +461,17 @@ class SessionHttpTest(
             onRefresh = null
         }
         assertThat(profileCalls.get()).isEqualTo(before)
+        val leasePlaceholder = SessionLease("", "", "")
+        val snapshotPlaceholder =
+            SessionSnapshot("", SessionUser(UUID.randomUUID(), emptyList(), false), null, emptyMap(), null, null, false)
+        val clientPlaceholder = mock(OAuth2AuthorizedClient::class.java)
+        verify(sessionLock, never()).saveAuthorizedClientIfOwned(
+            any() ?: leasePlaceholder,
+            any() ?: snapshotPlaceholder,
+            any() ?: "",
+            any() ?: clientPlaceholder,
+            any(),
+        )
         mvc.perform(get("/api/v1/session").cookie(target)).andExpect(jsonPath("$.authenticated").value(false))
     }
 
@@ -864,7 +880,7 @@ class SessionHttpTest(
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
-                    claim("sid", "mock-sid")
+                    claim("sid", issuerSessionId ?: "mock-sid")
                 }
             val nextRefresh = if (refresh == "mock-refresh") "mock-rotated-refresh" else "mock-next-refresh"
             exchange.json(

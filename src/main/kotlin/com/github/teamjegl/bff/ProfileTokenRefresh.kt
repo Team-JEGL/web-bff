@@ -10,7 +10,6 @@ import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorH
 import org.springframework.security.oauth2.client.registration.ClientRegistration
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2AuthorizationException
-import org.springframework.security.oauth2.core.OAuth2ErrorCodes
 import org.springframework.security.oauth2.core.endpoint.OAuth2AccessTokenResponse
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter
 import org.springframework.stereotype.Component
@@ -59,6 +58,7 @@ class ProfileTokenRefresh(
     internal fun rotate(
         client: OAuth2AuthorizedClient,
         subject: String,
+        expectedSid: String? = null,
     ): RefreshOutcome {
         val refresh = client.refreshToken ?: return RefreshOutcome.Reauthenticate
         val result =
@@ -70,9 +70,11 @@ class ProfileTokenRefresh(
         return try {
             userTokens.validate(result.accessToken.tokenValue, subject)
             val rotated = result.refreshToken
-            if (rotated == null || rotated.tokenValue == refresh.tokenValue ||
-                result.accessToken.expiresAt?.isAfter(Instant.now()) != true
-            ) {
+            val rotatedSid = accessTokenSid(result.accessToken.tokenValue)
+            val validSid = expectedSid == null || rotatedSid == expectedSid
+            val validRefresh = rotated != null && rotated.tokenValue != refresh.tokenValue
+            val validExpiry = result.accessToken.expiresAt?.isAfter(Instant.now()) == true
+            if (!validSid || !validRefresh || !validExpiry) {
                 RefreshOutcome.Reauthenticate
             } else {
                 RefreshOutcome.Rotated(OAuth2AuthorizedClient(client.clientRegistration, client.principalName, result.accessToken, rotated))
@@ -88,21 +90,13 @@ class ProfileTokenRefresh(
         } catch (_: UnclearRefreshOutcome) {
             RotationResponse.Reauthenticate
         } catch (failure: OAuth2AuthorizationException) {
-            when (failure.error.errorCode) {
-                OAuth2ErrorCodes.INVALID_GRANT -> {
-                    RotationResponse.Reauthenticate
-                }
-
-                INVALID_TOKEN_RESPONSE -> {
-                    if (isPreSendConnectFailure(failure)) RotationResponse.RetryLater else RotationResponse.Reauthenticate
-                }
-
-                else -> {
-                    RotationResponse.RetryLater
-                }
+            // Permit retry only on proved pre-send transport failures; all IdP responses may have consumed the token.
+            if (failure.error.errorCode == INVALID_TOKEN_RESPONSE && isPreSendConnectFailure(failure)) {
+                RotationResponse.RetryLater
+            } else {
+                RotationResponse.Reauthenticate
             }
         } catch (failure: RestClientException) {
-            // Only keep the refresh token when the request clearly failed before reaching the IdP.
             if (isPreSendConnectFailure(failure)) RotationResponse.RetryLater else RotationResponse.Reauthenticate
         }
 

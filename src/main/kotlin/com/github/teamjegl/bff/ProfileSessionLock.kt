@@ -1,22 +1,17 @@
 package com.github.teamjegl.bff
 
 import org.springframework.beans.factory.DisposableBean
-import org.springframework.beans.factory.annotation.Value
 import org.springframework.dao.DataAccessException
+import org.springframework.data.redis.connection.RedisConnection
 import org.springframework.data.redis.connection.ReturnType
 import org.springframework.data.redis.core.RedisCallback
-import org.springframework.data.redis.core.RedisTemplate
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.script.DefaultRedisScript
-import org.springframework.data.redis.serializer.RedisSerializer
 import org.springframework.http.HttpMethod
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizedClientRepository
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher
 import org.springframework.security.web.util.matcher.OrRequestMatcher
-import org.springframework.session.Session
-import org.springframework.session.SessionRepository
-import org.springframework.session.data.redis.RedisSessionRepository
 import org.springframework.stereotype.Component
 import java.time.Duration
 import java.time.Instant
@@ -63,7 +58,17 @@ internal data class SessionSnapshot(
     val expiresAt: Instant?,
     val clients: Map<String, OAuth2AuthorizedClient>,
     val version: Long?,
+    val issuerSid: String?,
+    val refreshReserved: Boolean,
 )
+
+internal enum class ReservationResult {
+    RESERVED,
+    SESSION_MISSING,
+    UNCERTAIN_INVALIDATED,
+    CONFLICT,
+    ERROR,
+}
 
 internal enum class AtomicSessionResult {
     UPDATED,
@@ -74,15 +79,17 @@ internal enum class AtomicSessionResult {
 
 /**
  * Serializes refresh-token mutations for one session in Redis, keeps the lease alive with a background heartbeat
- * while a refresh is in flight, and stores rotated tokens (or deletes a failed session) atomically with both lock
- * ownership and session-version CAS checks.
+ * while a refresh is in flight, atomically reserves the current token generation before submitting a refresh token
+ * (so lease expiry or failed persistence can never submit the same refresh token twice), and stores rotated tokens
+ * (or deletes a failed session) atomically with lock ownership, session-version, and reservation CAS checks.
+ *
+ * Multi-key Lua scripts operate on the lock key and Spring Session's default `spring:session:sessions:<id>` hash,
+ * targeting standalone/sentinel Redis; Redis Cluster would require hash-tag co-location across both keys.
  */
 @Component
 class ProfileSessionLock(
     private val redis: StringRedisTemplate,
-    private val sessionRepository: RedisSessionRepository,
-    @Value("\${spring.session.redis.namespace:${RedisSessionRepository.DEFAULT_KEY_NAMESPACE}}")
-    private val sessionNamespace: String = RedisSessionRepository.DEFAULT_KEY_NAMESPACE,
+    private val sessions: AtomicRedisSessionRepository,
 ) : DisposableBean {
     @Volatile
     internal var lease: Duration = DEFAULT_LEASE
@@ -123,7 +130,7 @@ class ProfileSessionLock(
     }
 
     internal fun readSession(sessionId: String): SessionSnapshot? {
-        val session: Session = (sessionRepository as SessionRepository<*>).findById(sessionId) ?: return null
+        val session = sessions.findById(sessionId) ?: return null
         val user = session.getAttribute<SessionUser>(SESSION_USER) ?: return null
         val expiresAt = session.getAttribute<Instant>(EXPIRES_AT)
 
@@ -134,7 +141,67 @@ class ProfileSessionLock(
                 ?.toMap()
                 .orEmpty()
         val version = session.getAttribute<Long>(TOKEN_VERSION)
-        return SessionSnapshot(sessionId, user, expiresAt, clients, version)
+        val issuerSid = session.getAttribute<String>(ISSUER_SID)
+        val refreshReserved = session.getAttribute<String>(REFRESH_RESERVED) != null
+        return SessionSnapshot(sessionId, user, expiresAt, clients, version, issuerSid, refreshReserved)
+    }
+
+    internal fun reserveRefreshIfOwned(
+        lease: SessionLease,
+        snapshot: SessionSnapshot,
+    ): ReservationResult {
+        val expectedVersion = snapshot.version?.let(sessions::serializeValue) ?: ByteArray(0)
+        val ownerMarker = sessions.serializeValue(lease.owner)
+        return try {
+            val result =
+                sessions.executeRaw(
+                    RedisCallback { connection ->
+                        connection.scriptingCommands().eval<Long>(
+                            RESERVE_REFRESH_SCRIPT,
+                            ReturnType.INTEGER,
+                            2,
+                            lease.key.toByteArray(Charsets.UTF_8),
+                            sessions.sessionKeyBytes(lease.sessionId),
+                            lease.owner.toByteArray(Charsets.UTF_8),
+                            TOKEN_VERSION_FIELD,
+                            expectedVersion,
+                            REFRESH_RESERVED_FIELD,
+                            ownerMarker,
+                        )
+                    },
+                )
+            when (result) {
+                1L -> ReservationResult.RESERVED
+                -1L -> ReservationResult.SESSION_MISSING
+                RESULT_UNCERTAIN_INVALIDATED -> ReservationResult.UNCERTAIN_INVALIDATED
+                0L -> ReservationResult.CONFLICT
+                else -> ReservationResult.ERROR
+            }
+        } catch (_: DataAccessException) {
+            ReservationResult.ERROR
+        }
+    }
+
+    internal fun releaseReservationIfOwned(
+        lease: SessionLease,
+        expectedVersion: Long?,
+    ): AtomicSessionResult {
+        val expectedVersionBytes = expectedVersion?.let(sessions::serializeValue) ?: ByteArray(0)
+        val ownerMarker = sessions.serializeValue(lease.owner)
+        return runAtomicScript { connection ->
+            connection.scriptingCommands().eval(
+                RELEASE_RESERVATION_SCRIPT,
+                ReturnType.INTEGER,
+                2,
+                lease.key.toByteArray(Charsets.UTF_8),
+                sessions.sessionKeyBytes(lease.sessionId),
+                lease.owner.toByteArray(Charsets.UTF_8),
+                TOKEN_VERSION_FIELD,
+                expectedVersionBytes,
+                REFRESH_RESERVED_FIELD,
+                ownerMarker,
+            )
+        }
     }
 
     internal fun saveAuthorizedClientIfOwned(
@@ -142,24 +209,36 @@ class ProfileSessionLock(
         snapshot: SessionSnapshot,
         registrationId: String,
         rotated: OAuth2AuthorizedClient,
+        boundSid: String?,
     ): AtomicSessionResult {
         val updatedClients = HashMap(snapshot.clients).apply { put(registrationId, rotated) }
-        val serializedClients = serializeSessionValue(updatedClients)
-        val expectedVersion = snapshot.version?.let(::serializeSessionValue) ?: ByteArray(0)
-        val nextVersion = serializeSessionValue((snapshot.version ?: 0L) + 1L)
+        val serializedClients = sessions.serializeValue(updatedClients)
+        val expectedVersion = snapshot.version?.let(sessions::serializeValue) ?: ByteArray(0)
+        val nextVersion = sessions.serializeValue((snapshot.version ?: 0L) + 1L)
+        val ownerMarker = sessions.serializeValue(lease.owner)
+        val serializedSid =
+            if (snapshot.issuerSid == null && !boundSid.isNullOrBlank()) {
+                sessions.serializeValue(boundSid)
+            } else {
+                ByteArray(0)
+            }
         return runAtomicScript { connection ->
             connection.scriptingCommands().eval(
                 SAVE_TOKENS_SCRIPT,
                 ReturnType.INTEGER,
                 2,
                 lease.key.toByteArray(Charsets.UTF_8),
-                sessionKey(lease.sessionId).toByteArray(Charsets.UTF_8),
+                sessions.sessionKeyBytes(lease.sessionId),
                 lease.owner.toByteArray(Charsets.UTF_8),
                 AUTHORIZED_CLIENTS_FIELD,
                 serializedClients,
                 TOKEN_VERSION_FIELD,
                 expectedVersion,
                 nextVersion,
+                REFRESH_RESERVED_FIELD,
+                ownerMarker,
+                ISSUER_SID_FIELD,
+                serializedSid,
             )
         }
     }
@@ -168,17 +247,20 @@ class ProfileSessionLock(
         lease: SessionLease,
         expectedVersion: Long?,
     ): AtomicSessionResult {
-        val expectedVersionBytes = expectedVersion?.let(::serializeSessionValue) ?: ByteArray(0)
+        val expectedVersionBytes = expectedVersion?.let(sessions::serializeValue) ?: ByteArray(0)
+        val ownerMarker = sessions.serializeValue(lease.owner)
         return runAtomicScript { connection ->
             connection.scriptingCommands().eval(
                 INVALIDATE_SESSION_SCRIPT,
                 ReturnType.INTEGER,
                 2,
                 lease.key.toByteArray(Charsets.UTF_8),
-                sessionKey(lease.sessionId).toByteArray(Charsets.UTF_8),
+                sessions.sessionKeyBytes(lease.sessionId),
                 lease.owner.toByteArray(Charsets.UTF_8),
                 TOKEN_VERSION_FIELD,
                 expectedVersionBytes,
+                REFRESH_RESERVED_FIELD,
+                ownerMarker,
             )
         }
     }
@@ -225,9 +307,9 @@ class ProfileSessionLock(
         return future
     }
 
-    private fun runAtomicScript(eval: (org.springframework.data.redis.connection.RedisConnection) -> Long?): AtomicSessionResult =
+    private fun runAtomicScript(eval: (RedisConnection) -> Long?): AtomicSessionResult =
         try {
-            when (sessionRepository.sessionRedisOperations.execute(RedisCallback { eval(it) })) {
+            when (sessions.executeRaw(RedisCallback { eval(it) })) {
                 1L -> AtomicSessionResult.UPDATED
                 -1L -> AtomicSessionResult.SESSION_MISSING
                 0L -> AtomicSessionResult.CONFLICT
@@ -237,25 +319,18 @@ class ProfileSessionLock(
             AtomicSessionResult.ERROR
         }
 
-    private fun serializeSessionValue(value: Any): ByteArray {
-        val serializer =
-            (sessionRepository.sessionRedisOperations as? RedisTemplate<*, *>)?.hashValueSerializer
-                ?: RedisSerializer.java()
-        @Suppress("UNCHECKED_CAST")
-        return requireNotNull((serializer as RedisSerializer<Any>).serialize(value))
-    }
-
-    private fun sessionKey(sessionId: String): String = "${sessionNamespace.trim()}:sessions:$sessionId"
-
     private companion object {
         const val LOCK_PREFIX = "web-bff:profile-lock:"
         const val RENEW_DIVISOR = 3L
         const val MIN_RENEW_MILLIS = 25L
+        const val RESULT_UNCERTAIN_INVALIDATED = -2L
         val DEFAULT_LEASE: Duration = Duration.ofMinutes(2)
         val AUTHORIZED_CLIENTS_ATTR: String =
             HttpSessionOAuth2AuthorizedClientRepository::class.java.name + ".AUTHORIZED_CLIENTS"
         val AUTHORIZED_CLIENTS_FIELD: ByteArray = "sessionAttr:$AUTHORIZED_CLIENTS_ATTR".toByteArray(Charsets.UTF_8)
         val TOKEN_VERSION_FIELD: ByteArray = "sessionAttr:$TOKEN_VERSION".toByteArray(Charsets.UTF_8)
+        val REFRESH_RESERVED_FIELD: ByteArray = "sessionAttr:$REFRESH_RESERVED".toByteArray(Charsets.UTF_8)
+        val ISSUER_SID_FIELD: ByteArray = "sessionAttr:$ISSUER_SID".toByteArray(Charsets.UTF_8)
 
         val RELEASE =
             DefaultRedisScript(
@@ -267,6 +342,37 @@ class ProfileSessionLock(
                 "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
                 Long::class.javaObjectType,
             )
+        val RESERVE_REFRESH_SCRIPT: ByteArray =
+            """
+            if redis.call('EXISTS', KEYS[2]) == 0 then return -1 end
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            local current = redis.call('HGET', KEYS[2], ARGV[2])
+            if ARGV[3] == '' then
+                if current ~= false then return 0 end
+            else
+                if current ~= ARGV[3] then return 0 end
+            end
+            if redis.call('HEXISTS', KEYS[2], ARGV[4]) == 1 then
+                redis.call('DEL', KEYS[2])
+                return -2
+            end
+            redis.call('HSET', KEYS[2], ARGV[4], ARGV[5])
+            return 1
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+        val RELEASE_RESERVATION_SCRIPT: ByteArray =
+            """
+            if redis.call('EXISTS', KEYS[2]) == 0 then return -1 end
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            local current = redis.call('HGET', KEYS[2], ARGV[2])
+            if ARGV[3] == '' then
+                if current ~= false then return 0 end
+            else
+                if current ~= ARGV[3] then return 0 end
+            end
+            if redis.call('HGET', KEYS[2], ARGV[4]) ~= ARGV[5] then return 0 end
+            redis.call('HDEL', KEYS[2], ARGV[4])
+            return 1
+            """.trimIndent().toByteArray(Charsets.UTF_8)
         val SAVE_TOKENS_SCRIPT: ByteArray =
             """
             if redis.call('EXISTS', KEYS[2]) == 0 then return -1 end
@@ -277,7 +383,12 @@ class ProfileSessionLock(
             else
                 if current ~= ARGV[5] then return 0 end
             end
+            if redis.call('HGET', KEYS[2], ARGV[7]) ~= ARGV[8] then return 0 end
             redis.call('HSET', KEYS[2], ARGV[2], ARGV[3], ARGV[4], ARGV[6])
+            if ARGV[10] ~= '' then
+                redis.call('HSET', KEYS[2], ARGV[9], ARGV[10])
+            end
+            redis.call('HDEL', KEYS[2], ARGV[7])
             return 1
             """.trimIndent().toByteArray(Charsets.UTF_8)
         val INVALIDATE_SESSION_SCRIPT: ByteArray =
@@ -290,6 +401,7 @@ class ProfileSessionLock(
             else
                 if current ~= ARGV[3] then return 0 end
             end
+            if redis.call('HGET', KEYS[2], ARGV[4]) ~= ARGV[5] then return 0 end
             redis.call('DEL', KEYS[2])
             return 1
             """.trimIndent().toByteArray(Charsets.UTF_8)

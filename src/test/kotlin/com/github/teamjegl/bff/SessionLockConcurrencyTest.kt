@@ -24,16 +24,13 @@ import org.mockito.Mockito.mock
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
-import org.springframework.data.redis.core.RedisTemplate
 import org.springframework.data.redis.core.StringRedisTemplate
-import org.springframework.data.redis.serializer.RedisSerializer
 import org.springframework.http.MediaType
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.registration.ClientRegistration
 import org.springframework.security.oauth2.core.OAuth2AccessToken
 import org.springframework.security.oauth2.core.OAuth2RefreshToken
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
-import org.springframework.session.data.redis.RedisSessionRepository
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
@@ -76,10 +73,12 @@ class SessionLockConcurrencyTest(
     @param:Autowired private val mvc: MockMvc,
     @param:Autowired private val registration: ClientRegistration,
     @param:Autowired private val redisTemplate: StringRedisTemplate,
-    @param:Autowired private val lock: ProfileSessionLock,
-    @param:Autowired private val sessionRepository: RedisSessionRepository,
+    @param:Autowired private val sessionRepository: AtomicRedisSessionRepository,
     @param:Autowired private val tokenRefresh: ProfileTokenRefresh,
 ) {
+    @MockitoSpyBean
+    private lateinit var lock: ProfileSessionLock
+
     @MockitoSpyBean
     private lateinit var revocations: SessionRevocations
 
@@ -91,6 +90,10 @@ class SessionLockConcurrencyTest(
         refreshCalls.set(0)
         profileTokens.clear()
         refreshErrorCode = null
+        idTokenSidOverride = null
+        accessTokenSidOverride = null
+        omitIdTokenSid = false
+        rotatedAccessSidOverride = null
         revoked = null
         onRefresh = null
         onProfile = null
@@ -160,7 +163,7 @@ class SessionLockConcurrencyTest(
     }
 
     @Test
-    fun `refresh keeps the session on pre-connect failure or non-invalid-grant 4xx`() {
+    fun `refresh permits retry only on proved pre-send connect failure and requires re-auth on OAuth errors`() {
         val closedPort = ServerSocket(0).use { it.localPort }
         val unreachableRegistration =
             ClientRegistration
@@ -180,10 +183,196 @@ class SessionLockConcurrencyTest(
         accessExpiresIn = 1
         val session = login()
         refreshErrorCode = "invalid_client"
-        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
-        mvc.perform(get("/api/v1/session").cookie(session)).andExpect(jsonPath("$.authenticated").value(true))
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        mvc.perform(get("/api/v1/session").cookie(session)).andExpect(jsonPath("$.authenticated").value(false))
         refreshErrorCode = null
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        assertThat(refreshCalls.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun `lease expiry mid-refresh prevents a second request from submitting the same refresh token`() {
+        accessExpiresIn = 1
+        val session = login()
+        val refreshEntered = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        onRefresh = {
+            refreshEntered.countDown()
+            releaseRefresh.await(5, TimeUnit.SECONDS)
+        }
+        try {
+            Executors.newSingleThreadExecutor().use { executor ->
+                val first =
+                    executor.submit<Int> {
+                        mvc
+                            .perform(get(PROFILE_PATH).cookie(session))
+                            .andReturn()
+                            .response.status
+                    }
+                assertThat(refreshEntered.await(3, TimeUnit.SECONDS)).isTrue()
+                // Simulate lease expiry mid-refresh by deleting the lock key while the first refresh is still in flight.
+                releaseSessionLocks()
+                // Second request acquires the lock, sees the reserved generation, invalidates, and never submits /token again.
+                mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+                releaseRefresh.countDown()
+                assertThat(first.get(5, TimeUnit.SECONDS)).isEqualTo(401)
+            }
+            assertThat(refreshCalls.get()).isEqualTo(1)
+            assertThat(profileTokens).isEmpty()
+        } finally {
+            releaseRefresh.countDown()
+        }
+    }
+
+    @Test
+    fun `concurrent session commit after logout never recreates a deleted Redis hash`() {
+        val session = login()
+        val sessionId = decodeSessionId(session)
+        val stale = requireNotNull(sessionRepository.findById(sessionId))
+        stale.lastAccessedTime = Instant.now().plusSeconds(10)
+        stale.setAttribute("stale.attr", "should-not-resurrect")
+
+        val csrf = sessionCsrf(session)
+        mvc
+            .perform(
+                post("/api/v1/auth/logout")
+                    .cookie(session)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("X-CSRF-Token", csrf),
+            ).andExpect(status().isOk)
+        assertThat(redisTemplate.hasKey(sessionRepository.sessionKey(sessionId))).isFalse()
+
+        sessionRepository.save(stale)
+        assertThat(redisTemplate.hasKey(sessionRepository.sessionKey(sessionId))).isFalse()
+        assertThat(sessionRepository.findById(sessionId)).isNull()
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+    }
+
+    @Test
+    fun `local logout between lock release and downstream re-call stops dispatch`() {
+        accessExpiresIn = 1
+        val session = login()
+        val csrf = sessionCsrf(session)
+        val sessionId = decodeSessionId(session)
+        val reads = AtomicInteger()
+        doAnswer { invocation ->
+            val call = reads.incrementAndGet()
+            // 1: inside refreshUnderLock; 2: post-unlock verifyLiveSession immediately before dispatch.
+            if (call == 2) {
+                mvc
+                    .perform(
+                        post("/api/v1/auth/logout")
+                            .cookie(session)
+                            .header("Sec-Fetch-Site", "same-origin")
+                            .header("X-CSRF-Token", csrf),
+                    ).andExpect(status().isOk)
+            }
+            invocation.callRealMethod()
+        }.`when`(lock).readSession(sessionId)
+
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        assertThat(profileTokens).isEmpty()
+        assertThat(revoked).isNotNull()
+        assertThat(redisTemplate.hasKey(sessionRepository.sessionKey(sessionId))).isFalse()
+    }
+
+    @Test
+    fun `local logout before initial downstream dispatch stops dispatch`() {
+        val session = login()
+        val csrf = sessionCsrf(session)
+        val sessionId = decodeSessionId(session)
+        var loggedOut = false
+        doAnswer { invocation ->
+            if (!loggedOut) {
+                loggedOut = true
+                mvc
+                    .perform(
+                        post("/api/v1/auth/logout")
+                            .cookie(session)
+                            .header("Sec-Fetch-Site", "same-origin")
+                            .header("X-CSRF-Token", csrf),
+                    ).andExpect(status().isOk)
+            }
+            invocation.callRealMethod()
+        }.`when`(lock).readSession(sessionId)
+
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        assertThat(profileTokens).isEmpty()
+        assertThat(redisTemplate.hasKey(sessionRepository.sessionKey(sessionId))).isFalse()
+    }
+
+    @Test
+    fun `login rejects inconsistent sid between ID token and access token`() {
+        idTokenSidOverride = "sid-from-id-token"
+        accessTokenSidOverride = "sid-from-access-token"
+        val start =
+            mvc
+                .perform(get("/api/v1/auth/login").param("returnTo", "/me"))
+                .andExpect(status().isFound)
+                .andReturn()
+                .response
+        val anonymous = extractCookie(start.getHeader("Set-Cookie"))
+        val authorization = parseForm(URI.create(requireNotNull(start.redirectedUrl)).rawQuery)
+        nonce = authorization.getValue("nonce")
+        challenge = authorization.getValue("code_challenge")
+        mvc
+            .perform(
+                get("/api/v1/auth/callback")
+                    .cookie(anonymous)
+                    .param("state", authorization.getValue("state"))
+                    .param("code", "mock-code"),
+            ).andExpect(status().isFound)
+            .andExpect(header().string("Location", LOGIN_FAILED))
+    }
+
+    @Test
+    fun `refresh rejects a rotated access token whose sid differs from the bound session sid`() {
+        val sid = UUID.randomUUID().toString()
+        accessExpiresIn = 1
+        val session = login(sid)
+        rotatedAccessSidOverride = "different-rotated-sid"
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        assertThat(profileTokens).isEmpty()
+        mvc.perform(get("/api/v1/session").cookie(session)).andExpect(jsonPath("$.authenticated").value(false))
+    }
+
+    @Test
+    fun `legacy access-token-only session binds sid on rotation and honors sid revocation`() {
+        val legacySid = UUID.randomUUID().toString()
+        omitIdTokenSid = true
+        accessExpiresIn = 1
+        val session = login(legacySid)
+        val sessionId = decodeSessionId(session)
+        // Simulate a legacy session persisted before bff.issuerSid existed.
+        sessionRepository.executeRaw { connection ->
+            connection.hashCommands().hDel(
+                sessionRepository.sessionKeyBytes(sessionId),
+                "sessionAttr:$ISSUER_SID".toByteArray(Charsets.UTF_8),
+            )
+        }
+        assertThat(lock.readSession(sessionId)?.issuerSid).isNull()
+
         mvc.perform(get(PROFILE_PATH).cookie(session)).andExpect(status().isOk)
+        assertThat(lock.readSession(sessionId)?.issuerSid).isEqualTo(legacySid)
+
+        postLogoutToken(logoutToken(legacySid)).andExpect(status().isOk)
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+    }
+
+    @Test
+    fun `existing session with inconsistent bound sid and access token sid is rejected and invalidated`() {
+        val session = login(UUID.randomUUID().toString())
+        val sessionId = decodeSessionId(session)
+        sessionRepository.executeRaw { connection ->
+            connection.hashCommands().hSet(
+                sessionRepository.sessionKeyBytes(sessionId),
+                "sessionAttr:$ISSUER_SID".toByteArray(Charsets.UTF_8),
+                sessionRepository.serializeValue("mismatched-bound-sid"),
+            )
+        }
+        mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        assertThat(profileTokens).isEmpty()
+        assertThat(redisTemplate.hasKey(sessionRepository.sessionKey(sessionId))).isFalse()
     }
 
     @Test
@@ -293,14 +482,10 @@ class SessionLockConcurrencyTest(
         sessionId: String,
         version: Long,
     ) {
-        val ops = sessionRepository.sessionRedisOperations
-
-        @Suppress("UNCHECKED_CAST")
-        val serializer = ((ops as? RedisTemplate<*, *>)?.hashValueSerializer ?: RedisSerializer.java()) as RedisSerializer<Any>
-        val serialized = requireNotNull(serializer.serialize(version))
-        ops.execute { connection ->
+        val serialized = sessionRepository.serializeValue(version)
+        sessionRepository.executeRaw { connection ->
             connection.hashCommands().hSet(
-                "spring:session:sessions:$sessionId".toByteArray(Charsets.UTF_8),
+                sessionRepository.sessionKeyBytes(sessionId),
                 "sessionAttr:$TOKEN_VERSION".toByteArray(Charsets.UTF_8),
                 serialized,
             )
@@ -389,6 +574,18 @@ class SessionLockConcurrencyTest(
         private var refreshErrorCode: String? = null
 
         @Volatile
+        private var idTokenSidOverride: String? = null
+
+        @Volatile
+        private var accessTokenSidOverride: String? = null
+
+        @Volatile
+        private var omitIdTokenSid = false
+
+        @Volatile
+        private var rotatedAccessSidOverride: String? = null
+
+        @Volatile
         private var revoked: String? = null
 
         @Volatile
@@ -457,15 +654,21 @@ class SessionLockConcurrencyTest(
                 } else {
                     signed(listOf("web-bff")) {
                         claim("nonce", nonce)
-                        claim("sid", issuerSessionId)
+                        if (!omitIdTokenSid) claim("sid", idTokenSidOverride ?: issuerSessionId)
                     }
+                }
+            val accessSid =
+                if (refresh) {
+                    rotatedAccessSidOverride ?: issuerSessionId
+                } else {
+                    accessTokenSidOverride ?: issuerSessionId
                 }
             val access =
                 signed(listOf("auth-service")) {
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
-                    claim("sid", issuerSessionId)
+                    claim("sid", accessSid)
                     jwtID(UUID.randomUUID().toString())
                 }
             val refreshToken = "refresh-${UUID.randomUUID()}"

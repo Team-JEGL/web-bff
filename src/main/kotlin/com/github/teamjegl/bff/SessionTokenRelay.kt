@@ -20,9 +20,9 @@ import java.time.Instant
  *
  * A `send` result of 503 without a body means the dependency failed; it becomes `DEPENDENCY_UNAVAILABLE`.
  *
- * The session lock is held only for token refresh: downstream calls run outside the lock, the latest session state is
- * re-read inside the lock, revocation is re-checked before refresh, before storing rotated tokens, and before the
- * downstream re-call, and rotated tokens are stored atomically with lock ownership and session-version CAS.
+ * The session lock is held only for token refresh: downstream calls run outside the lock, live session existence,
+ * absolute expiry, sid consistency, and back-channel revocation are re-checked immediately before every dispatch and
+ * before/after refresh, and token generations are atomically reserved before calling the IdP and persisted via CAS.
  */
 @Component
 class SessionTokenRelay(
@@ -105,10 +105,18 @@ class SessionTokenRelay(
         if (needsRefresh(stored)) {
             return refreshAndSend(sessionId, null, authentication, send)
         }
-        val first = send(stored)
+        val live =
+            when (val verified = verifyLiveSession(sessionId, authentication)) {
+                is LiveCheck.Valid -> verified.client
+                LiveCheck.Invalid -> return RelayOutcome.SessionRequired
+            }
+        if (needsRefresh(live)) {
+            return refreshAndSend(sessionId, null, authentication, send)
+        }
+        val first = send(live)
         // Resource-server security filters reject a 401 before dispatching to a handler, so a retry has no side effect.
         return if (first.statusCode == HttpStatus.UNAUTHORIZED) {
-            refreshAndSend(sessionId, stored.accessToken.tokenValue, authentication, send)
+            refreshAndSend(sessionId, live.accessToken.tokenValue, authentication, send)
         } else {
             RelayOutcome.Response(first)
         }
@@ -132,10 +140,9 @@ class SessionTokenRelay(
             is LockResult.Acquired -> {
                 when (val refreshed = locked.value) {
                     is UnderLockResult.Ready -> {
-                        if (isRevoked(authentication, refreshed.client)) {
-                            RelayOutcome.SessionRequired
-                        } else {
-                            RelayOutcome.Response(send(refreshed.client))
+                        when (verifyLiveSession(sessionId, authentication, refreshed.client)) {
+                            is LiveCheck.Valid -> RelayOutcome.Response(send(refreshed.client))
+                            LiveCheck.Invalid -> RelayOutcome.SessionRequired
                         }
                     }
 
@@ -156,37 +163,65 @@ class SessionTokenRelay(
         failedAccessToken: String?,
         authentication: OAuth2AuthenticationToken,
     ): UnderLockResult {
-        val snapshot =
-            try {
-                lock.readSession(lease.sessionId)
-            } catch (_: DataAccessException) {
-                return UnderLockResult.Unavailable
-            } ?: return UnderLockResult.SessionRequired
-
+        val snapshot = lock.readSession(lease.sessionId) ?: return UnderLockResult.SessionRequired
         if (snapshot.expiresAt?.isAfter(Instant.now()) == false) {
             return UnderLockResult.SessionRequired
         }
         val registrationId = authentication.authorizedClientRegistrationId
         val latest = snapshot.clients[registrationId] ?: return UnderLockResult.SessionRequired
-        if (isRevoked(authentication, latest)) {
-            return UnderLockResult.SessionRequired
-        }
-        if (!needsRefresh(latest) && (failedAccessToken == null || latest.accessToken.tokenValue != failedAccessToken)) {
+        val sid =
+            when (val resolved = checkSidAndRevocation(authentication, snapshot.issuerSid, latest)) {
+                is SidCheck.Active -> resolved.sid
+                SidCheck.Invalid -> return UnderLockResult.SessionRequired
+            }
+        if (canReuseLatest(snapshot, latest, failedAccessToken)) {
             return UnderLockResult.Ready(latest)
         }
-        return rotateAndPersist(lease, snapshot, registrationId, latest, authentication)
+        return reserveAndRotate(lease, snapshot, registrationId, latest, authentication, sid)
     }
 
+    @Suppress("LongParameterList")
+    private fun reserveAndRotate(
+        lease: SessionLease,
+        snapshot: SessionSnapshot,
+        registrationId: String,
+        latest: OAuth2AuthorizedClient,
+        authentication: OAuth2AuthenticationToken,
+        boundSid: String?,
+    ): UnderLockResult =
+        when (lock.reserveRefreshIfOwned(lease, snapshot)) {
+            ReservationResult.RESERVED -> {
+                rotateAndPersist(lease, snapshot, registrationId, latest, authentication, boundSid)
+            }
+
+            ReservationResult.SESSION_MISSING,
+            ReservationResult.UNCERTAIN_INVALIDATED,
+            -> {
+                UnderLockResult.SessionRequired
+            }
+
+            ReservationResult.CONFLICT,
+            ReservationResult.ERROR,
+            -> {
+                UnderLockResult.Unavailable
+            }
+        }
+
+    @Suppress("LongParameterList")
     private fun rotateAndPersist(
         lease: SessionLease,
         snapshot: SessionSnapshot,
         registrationId: String,
         latest: OAuth2AuthorizedClient,
         authentication: OAuth2AuthenticationToken,
+        boundSid: String?,
     ): UnderLockResult =
-        when (val rotated = refresh.rotate(latest, authentication.name)) {
+        when (val rotated = refresh.rotate(latest, authentication.name, boundSid)) {
             RefreshOutcome.RetryLater -> {
-                UnderLockResult.Unavailable
+                when (lock.releaseReservationIfOwned(lease, snapshot.version)) {
+                    AtomicSessionResult.SESSION_MISSING -> UnderLockResult.SessionRequired
+                    else -> UnderLockResult.Unavailable
+                }
             }
 
             RefreshOutcome.Reauthenticate -> {
@@ -197,33 +232,53 @@ class SessionTokenRelay(
             }
 
             is RefreshOutcome.Rotated -> {
-                if (isRevoked(authentication, latest, rotated.client)) {
-                    UnderLockResult.SessionRequired
-                } else {
-                    when (lock.saveAuthorizedClientIfOwned(lease, snapshot, registrationId, rotated.client)) {
-                        AtomicSessionResult.UPDATED -> UnderLockResult.Ready(rotated.client)
-                        AtomicSessionResult.SESSION_MISSING -> UnderLockResult.SessionRequired
-                        AtomicSessionResult.CONFLICT, AtomicSessionResult.ERROR -> UnderLockResult.Unavailable
+                when (checkSidAndRevocation(authentication, boundSid, rotated.client)) {
+                    SidCheck.Invalid -> {
+                        UnderLockResult.SessionRequired
+                    }
+
+                    is SidCheck.Active -> {
+                        when (lock.saveAuthorizedClientIfOwned(lease, snapshot, registrationId, rotated.client, boundSid)) {
+                            AtomicSessionResult.UPDATED -> UnderLockResult.Ready(rotated.client)
+                            AtomicSessionResult.SESSION_MISSING -> UnderLockResult.SessionRequired
+                            AtomicSessionResult.CONFLICT, AtomicSessionResult.ERROR -> UnderLockResult.Unavailable
+                        }
                     }
                 }
             }
         }
 
-    private fun needsRefresh(client: OAuth2AuthorizedClient): Boolean =
-        client.accessToken.expiresAt?.isAfter(Instant.now().plus(REFRESH_SKEW)) != true
-
-    private fun isRevoked(
+    @Suppress("ReturnCount")
+    private fun verifyLiveSession(
+        sessionId: String,
         authentication: OAuth2AuthenticationToken,
-        primary: OAuth2AuthorizedClient,
-        secondary: OAuth2AuthorizedClient? = null,
-    ): Boolean {
-        val user = authentication.principal as? OidcUser ?: return false
-        val idTokenSid = user.idToken.claims["sid"] as? String
-        if (idTokenSid != null) return revocations.isRevoked(user, idTokenSid)
-        val primarySid = accessTokenSid(primary)
-        if (revocations.isRevoked(user, primarySid)) return true
-        val secondarySid = secondary?.let(::accessTokenSid)
-        return secondarySid != null && secondarySid != primarySid && revocations.isRevoked(user, secondarySid)
+        dispatchedClient: OAuth2AuthorizedClient? = null,
+    ): LiveCheck {
+        val snapshot = lock.readSession(sessionId) ?: return LiveCheck.Invalid
+        if (snapshot.expiresAt?.isAfter(Instant.now()) == false) return LiveCheck.Invalid
+        val liveClient = snapshot.clients[authentication.authorizedClientRegistrationId] ?: return LiveCheck.Invalid
+        val candidate = dispatchedClient ?: liveClient
+        return when (checkSidAndRevocation(authentication, snapshot.issuerSid, candidate)) {
+            is SidCheck.Active -> LiveCheck.Valid(candidate)
+            SidCheck.Invalid -> LiveCheck.Invalid
+        }
+    }
+
+    private fun checkSidAndRevocation(
+        authentication: OAuth2AuthenticationToken,
+        boundSid: String?,
+        client: OAuth2AuthorizedClient,
+    ): SidCheck {
+        val user = authentication.principal as? OidcUser ?: return SidCheck.Active(null)
+        return when (val resolution = resolveSessionSid(boundSid, user, client)) {
+            SidResolution.Inconsistent -> {
+                SidCheck.Invalid
+            }
+
+            is SidResolution.Resolved -> {
+                if (revocations.isRevoked(user, resolution.sid)) SidCheck.Invalid else SidCheck.Active(resolution.sid)
+            }
+        }
     }
 
     private fun sessionRequired(
@@ -233,6 +288,22 @@ class SessionTokenRelay(
         request.getSession(false)?.invalidate()
         problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
         return null
+    }
+
+    private sealed interface LiveCheck {
+        data class Valid(
+            val client: OAuth2AuthorizedClient,
+        ) : LiveCheck
+
+        data object Invalid : LiveCheck
+    }
+
+    private sealed interface SidCheck {
+        data class Active(
+            val sid: String?,
+        ) : SidCheck
+
+        data object Invalid : SidCheck
     }
 
     private sealed interface RelayOutcome {
@@ -256,8 +327,18 @@ class SessionTokenRelay(
 
         data object Unavailable : UnderLockResult
     }
+}
 
-    private companion object {
-        val REFRESH_SKEW: Duration = Duration.ofSeconds(30)
-    }
+private val REFRESH_SKEW: Duration = Duration.ofSeconds(30)
+
+private fun needsRefresh(client: OAuth2AuthorizedClient): Boolean =
+    client.accessToken.expiresAt?.isAfter(Instant.now().plus(REFRESH_SKEW)) != true
+
+private fun canReuseLatest(
+    snapshot: SessionSnapshot,
+    latest: OAuth2AuthorizedClient,
+    failedAccessToken: String?,
+): Boolean {
+    if (snapshot.refreshReserved || needsRefresh(latest)) return false
+    return failedAccessToken == null || latest.accessToken.tokenValue != failedAccessToken
 }

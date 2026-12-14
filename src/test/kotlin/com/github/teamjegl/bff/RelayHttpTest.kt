@@ -591,7 +591,7 @@ class RelayHttpTest(
     }
 
     @Test
-    fun `a token rotated after the session lease was lost is not saved`() {
+    fun `a token rotated after the session lease was lost is not saved and is never submitted again`() {
         accessExpiresIn = 1
         val session = login()
         onRefresh = { takeSessionLocks() }
@@ -601,12 +601,14 @@ class RelayHttpTest(
         assertThat(refreshCalls.get()).isEqualTo(1)
         assertThat(received).isEmpty()
 
-        // The session still holds the expired token, so the next request refreshes again and the session survives.
+        // The refresh generation was already reserved before calling the IdP, so the next request invalidates instead of retrying.
         releaseSessionLocks()
         onRefresh = null
-        mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).andExpect(status().isOk)
-        assertThat(refreshCalls.get()).isEqualTo(2)
-        assertThat(received).hasSize(1)
+        mvc
+            .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
+            .expectProblem(401, "BFF_SESSION_REQUIRED", "/api/v1/me/blocks")
+        assertThat(refreshCalls.get()).isEqualTo(1)
+        assertThat(received).isEmpty()
     }
 
     // Simulates an expired lease that another request of the same session acquired.
