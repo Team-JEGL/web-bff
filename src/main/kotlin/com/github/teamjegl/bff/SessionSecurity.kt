@@ -5,10 +5,12 @@ import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.dao.DataAccessException
+import org.springframework.data.redis.connection.RedisConnectionFactory
 import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
@@ -21,6 +23,7 @@ import org.springframework.security.oauth2.client.oidc.userinfo.OidcUserService
 import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository
 import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizationRequestRepository
 import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizedClientRepository
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY
@@ -30,6 +33,8 @@ import org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository
 import org.springframework.security.web.csrf.XorCsrfTokenRequestAttributeHandler
 import org.springframework.security.web.header.writers.StaticHeadersWriter
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher
+import org.springframework.session.config.annotation.web.http.EnableSpringHttpSession
+import org.springframework.session.data.redis.RedisSessionRepository
 import org.springframework.session.web.http.DefaultCookieSerializer
 import org.springframework.web.filter.OncePerRequestFilter
 import java.text.ParseException
@@ -39,10 +44,22 @@ private val backChannelLogout = PathPatternRequestMatcher.withDefaults().matcher
 
 internal const val RETURN_TO = "bff.returnTo"
 internal const val EXPIRES_AT = "bff.expiresAt"
+internal const val TOKEN_VERSION = "bff.tokenVersion"
+internal const val ISSUER_SID = "bff.issuerSid"
+internal const val REFRESH_RESERVED = "bff.refreshReserved"
 internal const val LOGIN_FAILED = "/login?error=BFF_LOGIN_FAILED"
 
 @Configuration(proxyBeanMethods = false)
+@EnableSpringHttpSession
 class SessionSecurity {
+    @Bean
+    fun sessionRepository(
+        connectionFactory: RedisConnectionFactory,
+        policy: BffPolicy,
+        @Value("\${spring.session.redis.namespace:${RedisSessionRepository.DEFAULT_KEY_NAMESPACE}}")
+        namespace: String = RedisSessionRepository.DEFAULT_KEY_NAMESPACE,
+    ): AtomicRedisSessionRepository = AtomicRedisSessionRepository(connectionFactory, policy.idleTimeout, namespace)
+
     @Bean
     fun cookieSerializer() =
         DefaultCookieSerializer().apply {
@@ -86,11 +103,14 @@ class SessionSecurity {
         userTokens: UserTokens,
         problems: ProblemResponses,
         revocations: SessionRevocations,
+        cookies: DefaultCookieSerializer,
     ): SecurityFilterChain {
         val csrf = HttpSessionCsrfTokenRepository().apply { setHeaderName("X-CSRF-Token") }
         return http
-            .addFilterBefore(SessionBoundary(policy, problems, revocations, authorizedClients), SecurityContextHolderFilter::class.java)
-            .authorizeHttpRequests {
+            .addFilterBefore(
+                SessionBoundary(policy, problems, revocations, authorizedClients, cookies),
+                SecurityContextHolderFilter::class.java,
+            ).authorizeHttpRequests {
                 it
                     .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
                     .permitAll()
@@ -127,9 +147,7 @@ class SessionSecurity {
                     .userInfoEndpoint {
                         val delegate = OidcUserService().apply { setRetrieveUserInfo { false } }
                         it.oidcUserService { grant ->
-                            delegate.loadUser(grant).also { user ->
-                                userTokens.validate(grant.accessToken.tokenValue, user.subject)
-                            }
+                            delegate.loadUser(grant).also { user -> validateLoginTokens(grant.accessToken.tokenValue, user, userTokens) }
                         }
                     }.successHandler { request, response, authentication ->
                         completeLogin(
@@ -154,16 +172,29 @@ class SessionSecurity {
         policy: BffPolicy,
     ) {
         val client =
-            authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
-                oauth.authorizedClientRegistrationId,
-                oauth,
-                request,
+            requireNotNull(
+                authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
+                    oauth.authorizedClientRegistrationId,
+                    oauth,
+                    request,
+                ),
             )
+        val user = oauth.principal as? OidcUser
+        val boundSid =
+            (user?.idToken?.claims?.get("sid") as? String)?.takeUnless(String::isBlank)
+                ?: accessTokenSid(client)?.takeUnless(String::isBlank)
         val session = request.getSession()
         val target = session.getAttribute(RETURN_TO) as? String ?: "/"
         session.removeAttribute(RETURN_TO)
-        session.setAttribute(SESSION_USER, userTokens.sessionUser(requireNotNull(client).accessToken.tokenValue))
+        session.removeAttribute(REFRESH_RESERVED)
+        session.setAttribute(SESSION_USER, userTokens.sessionUser(client.accessToken.tokenValue))
         session.setAttribute(EXPIRES_AT, Instant.now().plus(policy.sessionLifetime))
+        session.setAttribute(TOKEN_VERSION, 0L)
+        if (boundSid != null) {
+            session.setAttribute(ISSUER_SID, boundSid)
+        } else {
+            session.removeAttribute(ISSUER_SID)
+        }
         redirect(response, target)
     }
 }
@@ -174,6 +205,7 @@ private class SessionBoundary(
     private val problems: ProblemResponses,
     private val revocations: SessionRevocations,
     private val authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
+    private val cookies: DefaultCookieSerializer,
 ) : OncePerRequestFilter() {
     private val log = LoggerFactory.getLogger(javaClass)
     private val safeMethods = setOf("GET", "HEAD", "OPTIONS", "TRACE")
@@ -184,6 +216,9 @@ private class SessionBoundary(
         chain: FilterChain,
     ) {
         response.setHeader("Cache-Control", "no-store")
+        if (hasInvalidSessionCookie(request)) {
+            return problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+        }
         if (request.method !in safeMethods && !allowedOrigin(request)) {
             return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
         }
@@ -213,40 +248,79 @@ private class SessionBoundary(
         val session = request.getSession(false) ?: return false
         val expiresAt = session.getAttribute(EXPIRES_AT) as? Instant
         val context = session.getAttribute(SPRING_SECURITY_CONTEXT_KEY) as? SecurityContext
-        val revoked = isRevoked(request, context)
+        val boundSid = session.getAttribute(ISSUER_SID) as? String
+        val revoked = isRevokedOrInconsistent(request, context, boundSid)
         if (revoked || expiresAt?.isAfter(Instant.now()) == false) session.invalidate()
         return revoked
     }
 
-    private fun isRevoked(
+    private fun isRevokedOrInconsistent(
         request: HttpServletRequest,
         context: SecurityContext?,
+        boundSid: String?,
     ): Boolean {
         val authentication = context?.authentication as? OAuth2AuthenticationToken ?: return false
         val user = authentication.principal as? OidcUser ?: return false
-        val sid = user.idToken.claims["sid"] as? String ?: accessTokenSid(authentication, request)
-        return revocations.isRevoked(user, sid)
-    }
-
-    private fun accessTokenSid(
-        authentication: OAuth2AuthenticationToken,
-        request: HttpServletRequest,
-    ): String? {
         val client =
             authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
                 authentication.authorizedClientRegistrationId,
                 authentication,
                 request,
-            ) ?: return null
-        // Older sessions may carry the issuer sid only in the already verified access token.
-        return try {
-            SignedJWT.parse(client.accessToken.tokenValue).jwtClaimsSet.getStringClaim("sid")
-        } catch (_: ParseException) {
-            null
+            )
+        return when (val resolution = resolveSessionSid(boundSid, user, client)) {
+            SidResolution.Inconsistent -> true
+            is SidResolution.Resolved -> revocations.isRevoked(user, resolution.sid)
         }
+    }
+
+    private fun hasInvalidSessionCookie(request: HttpServletRequest): Boolean {
+        if (!SESSION_TOKEN_REQUEST.matches(request)) return false
+        val sessions = cookies.readCookieValues(request)
+        return sessions.isNotEmpty() && (sessions.size != 1 || !SESSION_ID.matches(sessions.single()))
     }
 
     private fun allowedOrigin(request: HttpServletRequest): Boolean =
         request.getHeader("Origin")?.let { it == policy.browserOrigin.toString() }
             ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
+}
+
+internal sealed interface SidResolution {
+    data class Resolved(
+        val sid: String?,
+    ) : SidResolution
+
+    data object Inconsistent : SidResolution
+}
+
+internal fun resolveSessionSid(
+    boundSid: String?,
+    user: OidcUser,
+    client: OAuth2AuthorizedClient?,
+): SidResolution {
+    val idTokenSid = (user.idToken.claims["sid"] as? String)?.takeUnless(String::isBlank)
+    val accessSid = client?.let(::accessTokenSid)?.takeUnless(String::isBlank)
+    val distinct = listOfNotNull(boundSid?.takeUnless(String::isBlank), idTokenSid, accessSid).distinct()
+    return if (distinct.size > 1) SidResolution.Inconsistent else SidResolution.Resolved(distinct.singleOrNull())
+}
+
+internal fun accessTokenSid(client: OAuth2AuthorizedClient): String? = accessTokenSid(client.accessToken.tokenValue)
+
+internal fun accessTokenSid(tokenValue: String): String? =
+    try {
+        SignedJWT.parse(tokenValue).jwtClaimsSet.getStringClaim("sid")
+    } catch (_: ParseException) {
+        null
+    }
+
+private fun validateLoginTokens(
+    accessTokenValue: String,
+    user: OidcUser,
+    userTokens: UserTokens,
+) {
+    userTokens.validate(accessTokenValue, user.subject)
+    val idSid = (user.idToken.claims["sid"] as? String)?.takeUnless(String::isBlank)
+    val accessSid = accessTokenSid(accessTokenValue)?.takeUnless(String::isBlank)
+    if (idSid != null && accessSid != null && idSid != accessSid) {
+        throw OAuth2AuthenticationException("invalid_token")
+    }
 }

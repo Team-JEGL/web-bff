@@ -2,6 +2,7 @@ package com.github.teamjegl.bff
 
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.dao.DataAccessException
 import org.springframework.http.HttpStatus
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken
@@ -31,12 +32,14 @@ data class LogoutResult(
 )
 
 @RestController
+@Suppress("LongParameterList")
 class SessionHttp(
     clients: InMemoryClientRegistrationRepository,
     private val requests: HttpSessionOAuth2AuthorizationRequestRepository,
     private val authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
     private val issuerLogout: IssuerLogout,
     private val problems: ProblemResponses,
+    private val lock: ProfileSessionLock,
 ) {
     private val resolver =
         DefaultOAuth2AuthorizationRequestResolver(clients, "/api/v1/auth/login").apply {
@@ -70,18 +73,50 @@ class SessionHttp(
     }
 
     @PostMapping("/api/v1/auth/logout")
+    @Suppress("ReturnCount")
     fun logout(
         authentication: OAuth2AuthenticationToken,
         request: HttpServletRequest,
         response: HttpServletResponse,
-    ): LogoutResult {
+    ): LogoutResult? {
+        val sessionId = request.getSession(false)?.id
+        if (sessionId == null) {
+            problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+            return null
+        }
+        val locked =
+            try {
+                lock.withLock(sessionId) {
+                    val latest =
+                        lock.readSession(sessionId)?.clients?.get(authentication.authorizedClientRegistrationId)
+                            ?: authorizedClients.loadAuthorizedClient(
+                                authentication.authorizedClientRegistrationId,
+                                authentication,
+                                request,
+                            )
+                    SecurityContextLogoutHandler().logout(request, response, authentication)
+                    latest
+                }
+            } catch (_: DataAccessException) {
+                LockResult.Unavailable
+            }
         val client =
-            authorizedClients.loadAuthorizedClient<OAuth2AuthorizedClient>(
-                authentication.authorizedClientRegistrationId,
-                authentication,
-                request,
-            )
-        SecurityContextLogoutHandler().logout(request, response, authentication)
+            when (locked) {
+                is LockResult.Acquired -> {
+                    locked.value
+                }
+
+                LockResult.Busy -> {
+                    problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "SESSION_LOCK_BUSY")
+                    return null
+                }
+
+                LockResult.Unavailable -> {
+                    problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
+                    return null
+                }
+            }
+        // Revoke at the IdP outside the session lock so a slow IdP call never blocks other requests.
         issuerLogout.revoke(client)
         return LogoutResult(issuerLogout.redirectUri)
     }

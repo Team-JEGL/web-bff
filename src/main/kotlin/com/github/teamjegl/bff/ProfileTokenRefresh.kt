@@ -10,16 +10,30 @@ import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorH
 import org.springframework.security.oauth2.client.registration.ClientRegistration
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.OAuth2AuthorizationException
-import org.springframework.security.oauth2.core.OAuth2ErrorCodes
 import org.springframework.security.oauth2.core.endpoint.OAuth2AccessTokenResponse
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter
 import org.springframework.stereotype.Component
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.UnknownHostException
+import java.net.http.HttpConnectTimeoutException
+import java.nio.channels.UnresolvedAddressException
 import java.time.Instant
 import java.util.function.Function
 
-internal class ProfileRefreshUnavailable : RuntimeException()
+internal sealed interface RefreshOutcome {
+    data class Rotated(
+        val client: OAuth2AuthorizedClient,
+    ) : RefreshOutcome
+
+    data object Reauthenticate : RefreshOutcome
+
+    data object RetryLater : RefreshOutcome
+}
+
+private class UnclearRefreshOutcome : RuntimeException()
 
 @Component
 class ProfileTokenRefresh(
@@ -35,40 +49,88 @@ class ProfileTokenRefresh(
                     .builder()
                     .requestFactory(oidcRequestFactory())
                     .configureMessageConverters { it.addCustomConverter(OAuth2AccessTokenResponseHttpMessageConverter()) }
-                    .defaultStatusHandler(HttpStatusCode::is5xxServerError) { _, _ -> throw ProfileRefreshUnavailable() }
+                    .defaultStatusHandler(HttpStatusCode::is5xxServerError) { _, _ -> throw UnclearRefreshOutcome() }
                     .defaultStatusHandler(OAuth2ErrorResponseErrorHandler())
                     .build(),
             )
         }
 
-    fun rotate(
+    internal fun rotate(
         client: OAuth2AuthorizedClient,
         subject: String,
-    ): OAuth2AuthorizedClient? {
-        val refresh = client.refreshToken ?: throw ProfileRefreshUnavailable()
-        val result = requestRotation(OAuth2RefreshTokenGrantRequest(client.clientRegistration, client.accessToken, refresh)) ?: return null
+        expectedSid: String? = null,
+    ): RefreshOutcome {
+        val refresh = client.refreshToken ?: return RefreshOutcome.Reauthenticate
+        val result =
+            when (val response = requestRotation(OAuth2RefreshTokenGrantRequest(client.clientRegistration, client.accessToken, refresh))) {
+                is RotationResponse.Received -> response.tokens
+                RotationResponse.Reauthenticate -> return RefreshOutcome.Reauthenticate
+                RotationResponse.RetryLater -> return RefreshOutcome.RetryLater
+            }
         return try {
             userTokens.validate(result.accessToken.tokenValue, subject)
             val rotated = result.refreshToken
-            if (rotated == null || rotated.tokenValue == refresh.tokenValue ||
-                result.accessToken.expiresAt?.isAfter(Instant.now()) != true
-            ) {
-                throw ProfileRefreshUnavailable()
+            val rotatedSid = accessTokenSid(result.accessToken.tokenValue)
+            val validSid = expectedSid == null || rotatedSid == expectedSid
+            val validRefresh = rotated != null && rotated.tokenValue != refresh.tokenValue
+            val validExpiry = result.accessToken.expiresAt?.isAfter(Instant.now()) == true
+            if (!validSid || !validRefresh || !validExpiry) {
+                RefreshOutcome.Reauthenticate
             } else {
-                OAuth2AuthorizedClient(client.clientRegistration, client.principalName, result.accessToken, rotated)
+                RefreshOutcome.Rotated(OAuth2AuthorizedClient(client.clientRegistration, client.principalName, result.accessToken, rotated))
             }
         } catch (_: OAuth2AuthenticationException) {
-            null
+            RefreshOutcome.Reauthenticate
         }
     }
 
-    private fun requestRotation(grant: OAuth2RefreshTokenGrantRequest): OAuth2AccessTokenResponse? =
+    private fun requestRotation(grant: OAuth2RefreshTokenGrantRequest): RotationResponse =
         try {
-            exchange.getTokenResponse(grant)
+            RotationResponse.Received(exchange.getTokenResponse(grant))
+        } catch (_: UnclearRefreshOutcome) {
+            RotationResponse.Reauthenticate
         } catch (failure: OAuth2AuthorizationException) {
-            if (failure.error.errorCode != OAuth2ErrorCodes.INVALID_GRANT) throw ProfileRefreshUnavailable()
-            null
-        } catch (_: RestClientException) {
-            throw ProfileRefreshUnavailable()
+            // Permit retry only on proved pre-send transport failures; all IdP responses may have consumed the token.
+            if (failure.error.errorCode == INVALID_TOKEN_RESPONSE && isPreSendConnectFailure(failure)) {
+                RotationResponse.RetryLater
+            } else {
+                RotationResponse.Reauthenticate
+            }
+        } catch (failure: RestClientException) {
+            if (isPreSendConnectFailure(failure)) RotationResponse.RetryLater else RotationResponse.Reauthenticate
         }
+
+    private fun isPreSendConnectFailure(failure: Throwable): Boolean {
+        var current: Throwable? = failure
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH) {
+            if (PRE_SEND_FAILURE_TYPES.any { it.isInstance(current) }) return true
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    private sealed interface RotationResponse {
+        data class Received(
+            val tokens: OAuth2AccessTokenResponse,
+        ) : RotationResponse
+
+        data object Reauthenticate : RotationResponse
+
+        data object RetryLater : RotationResponse
+    }
+
+    private companion object {
+        const val MAX_CAUSE_DEPTH = 16
+        const val INVALID_TOKEN_RESPONSE = "invalid_token_response"
+        val PRE_SEND_FAILURE_TYPES =
+            listOf(
+                ConnectException::class.java,
+                HttpConnectTimeoutException::class.java,
+                UnknownHostException::class.java,
+                NoRouteToHostException::class.java,
+                UnresolvedAddressException::class.java,
+            )
+    }
 }
