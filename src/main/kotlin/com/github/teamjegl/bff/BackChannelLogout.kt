@@ -176,6 +176,11 @@ class SessionRevocations(
             (revokedAt != null && requireNotNull(user.idToken.issuedAt).epochSecond <= revokedAt)
     }
 
+    internal fun revocationKeys(
+        user: OidcUser,
+        sid: String?,
+    ): Pair<String, String?> = key("sub", requireNotNull(user.subject)) to sid?.let { key("sid", it) }
+
     private fun key(
         kind: String,
         value: String,

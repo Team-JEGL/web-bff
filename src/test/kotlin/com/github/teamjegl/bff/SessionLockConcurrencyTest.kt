@@ -256,9 +256,9 @@ class SessionLockConcurrencyTest(
         val sessionId = decodeSessionId(session)
         val reads = AtomicInteger()
         doAnswer { invocation ->
-            val call = reads.incrementAndGet()
-            // 1: inside refreshUnderLock; 2: post-unlock verifyLiveSession immediately before dispatch.
-            if (call == 2) {
+            val snapshot = invocation.callRealMethod()
+            // 1: inside refreshUnderLock; 2: post-unlock readSession returns live snapshot right before isDispatchAuthorized.
+            if (reads.incrementAndGet() == 2) {
                 mvc
                     .perform(
                         post("/api/v1/auth/logout")
@@ -267,7 +267,7 @@ class SessionLockConcurrencyTest(
                             .header("X-CSRF-Token", csrf),
                     ).andExpect(status().isOk)
             }
-            invocation.callRealMethod()
+            snapshot
         }.`when`(lock).readSession(sessionId)
 
         mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
@@ -277,12 +277,14 @@ class SessionLockConcurrencyTest(
     }
 
     @Test
-    fun `local logout before initial downstream dispatch stops dispatch`() {
+    fun `local logout between initial live read and dispatch authorization stops dispatch`() {
         val session = login()
         val csrf = sessionCsrf(session)
         val sessionId = decodeSessionId(session)
         var loggedOut = false
         doAnswer { invocation ->
+            val snapshot = invocation.callRealMethod()
+            // Interleave local logout AFTER readSession returns the live snapshot and BEFORE isDispatchAuthorized.
             if (!loggedOut) {
                 loggedOut = true
                 mvc
@@ -293,12 +295,43 @@ class SessionLockConcurrencyTest(
                             .header("X-CSRF-Token", csrf),
                     ).andExpect(status().isOk)
             }
-            invocation.callRealMethod()
+            snapshot
         }.`when`(lock).readSession(sessionId)
 
         mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
         assertThat(profileTokens).isEmpty()
         assertThat(redisTemplate.hasKey(sessionRepository.sessionKey(sessionId))).isFalse()
+    }
+
+    @Test
+    fun `same-cookie re-login resets stale issuer sid and prior refresh reservation`() {
+        val oldSid = UUID.randomUUID().toString()
+        val newSid = UUID.randomUUID().toString()
+        val firstSession = login(oldSid)
+        val firstId = decodeSessionId(firstSession)
+        // Plant a stale refresh reservation from a prior uncertain refresh on the first session.
+        sessionRepository.executeRaw { connection ->
+            connection.hashCommands().hSet(
+                sessionRepository.sessionKeyBytes(firstId),
+                "sessionAttr:$REFRESH_RESERVED".toByteArray(Charsets.UTF_8),
+                sessionRepository.serializeValue("stale-owner"),
+            )
+        }
+        assertThat(lock.readSession(firstId)?.refreshReserved).isTrue()
+
+        // Re-login using the SAME browser session cookie with a new issuer sid and expiring access token.
+        accessExpiresIn = 1
+        val secondSession = loginWithCookie(firstSession, newSid)
+        val secondId = decodeSessionId(secondSession)
+        assertThat(secondId).isNotEqualTo(firstId)
+        val snapshot = requireNotNull(lock.readSession(secondId))
+        assertThat(snapshot.refreshReserved).isFalse()
+        assertThat(snapshot.issuerSid).isEqualTo(newSid)
+
+        // Back-channel logout for the old issuer sid must not revoke the new login, and refresh uses newSid cleanly.
+        postLogoutToken(logoutToken(oldSid)).andExpect(status().isOk)
+        mvc.perform(get(PROFILE_PATH).cookie(secondSession)).andExpect(status().isOk)
+        assertThat(refreshCalls.get()).isEqualTo(1)
     }
 
     @Test
@@ -461,19 +494,23 @@ class SessionLockConcurrencyTest(
         val sid = UUID.randomUUID().toString()
         accessExpiresIn = 1
         val session = login(sid)
-        val checks = AtomicInteger()
-        val placeholderUser = mock(OidcUser::class.java)
+        val snapshotPlaceholder =
+            SessionSnapshot("", SessionUser(UUID.randomUUID(), emptyList(), false), null, emptyMap(), null, null, false)
+        val userPlaceholder = mock(OidcUser::class.java)
+        val dispatchChecks = AtomicInteger()
         doAnswer { invocation ->
-            val call = checks.incrementAndGet()
-            // 1: SessionBoundary, 2: before refresh, 3: mid-refresh, 4: right before downstream re-call.
-            if (call == 4) {
-                postLogoutToken(logoutToken(sid)).andExpect(status().isOk)
-            }
+            dispatchChecks.incrementAndGet()
+            postLogoutToken(logoutToken(sid)).andExpect(status().isOk)
             invocation.callRealMethod()
-        }.`when`(revocations).isRevoked(any<OidcUser>() ?: placeholderUser, any())
+        }.`when`(lock).isDispatchAuthorized(
+            any() ?: snapshotPlaceholder,
+            any() ?: userPlaceholder,
+            any(),
+            any() ?: revocations,
+        )
 
         mvc.perform(get(PROFILE_PATH).cookie(session)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
-        assertThat(checks.get()).isGreaterThanOrEqualTo(4)
+        assertThat(dispatchChecks.get()).isEqualTo(1)
         assertThat(profileTokens).isEmpty()
         mvc.perform(get("/api/v1/session").cookie(session)).andExpect(jsonPath("$.authenticated").value(false))
     }
@@ -520,14 +557,21 @@ class SessionLockConcurrencyTest(
                 .content("logout_token=$token"),
         )
 
-    private fun login(sid: String = UUID.randomUUID().toString()): Cookie {
+    private fun login(sid: String = UUID.randomUUID().toString()): Cookie = loginWithCookie(null, sid)
+
+    private fun loginWithCookie(
+        existing: Cookie?,
+        sid: String,
+    ): Cookie {
+        val loginRequest = get("/api/v1/auth/login").param("returnTo", "/me")
+        if (existing != null) loginRequest.cookie(existing)
         val start =
             mvc
-                .perform(get("/api/v1/auth/login").param("returnTo", "/me"))
+                .perform(loginRequest)
                 .andExpect(status().isFound)
                 .andReturn()
                 .response
-        val anonymous = extractCookie(start.getHeader("Set-Cookie"))
+        val preLogin = existing ?: extractCookie(start.getHeader("Set-Cookie"))
         val authorization = parseForm(URI.create(requireNotNull(start.redirectedUrl)).rawQuery)
         nonce = authorization.getValue("nonce")
         challenge = authorization.getValue("code_challenge")
@@ -536,7 +580,7 @@ class SessionLockConcurrencyTest(
             mvc
                 .perform(
                     get("/api/v1/auth/callback")
-                        .cookie(anonymous)
+                        .cookie(preLogin)
                         .param("state", authorization.getValue("state"))
                         .param("code", "mock-code"),
                 ).andExpect(status().isFound)

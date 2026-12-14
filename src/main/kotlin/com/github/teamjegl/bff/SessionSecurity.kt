@@ -186,10 +186,15 @@ class SessionSecurity {
         val session = request.getSession()
         val target = session.getAttribute(RETURN_TO) as? String ?: "/"
         session.removeAttribute(RETURN_TO)
+        session.removeAttribute(REFRESH_RESERVED)
         session.setAttribute(SESSION_USER, userTokens.sessionUser(client.accessToken.tokenValue))
         session.setAttribute(EXPIRES_AT, Instant.now().plus(policy.sessionLifetime))
         session.setAttribute(TOKEN_VERSION, 0L)
-        if (boundSid != null) session.setAttribute(ISSUER_SID, boundSid)
+        if (boundSid != null) {
+            session.setAttribute(ISSUER_SID, boundSid)
+        } else {
+            session.removeAttribute(ISSUER_SID)
+        }
         redirect(response, target)
     }
 }

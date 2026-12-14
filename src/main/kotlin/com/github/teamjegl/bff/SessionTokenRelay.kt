@@ -258,9 +258,16 @@ class SessionTokenRelay(
         if (snapshot.expiresAt?.isAfter(Instant.now()) == false) return LiveCheck.Invalid
         val liveClient = snapshot.clients[authentication.authorizedClientRegistrationId] ?: return LiveCheck.Invalid
         val candidate = dispatchedClient ?: liveClient
-        return when (checkSidAndRevocation(authentication, snapshot.issuerSid, candidate)) {
-            is SidCheck.Active -> LiveCheck.Valid(candidate)
-            SidCheck.Invalid -> LiveCheck.Invalid
+        val user = authentication.principal as? OidcUser ?: return LiveCheck.Valid(candidate)
+        val sid =
+            when (val resolution = resolveSessionSid(snapshot.issuerSid, user, candidate)) {
+                SidResolution.Inconsistent -> return LiveCheck.Invalid
+                is SidResolution.Resolved -> resolution.sid
+            }
+        return if (lock.isDispatchAuthorized(snapshot, user, sid, revocations)) {
+            LiveCheck.Valid(candidate)
+        } else {
+            LiveCheck.Invalid
         }
     }
 

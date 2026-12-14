@@ -10,6 +10,7 @@ import org.springframework.data.redis.core.script.DefaultRedisScript
 import org.springframework.http.HttpMethod
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizedClientRepository
+import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher
 import org.springframework.security.web.util.matcher.OrRequestMatcher
 import org.springframework.stereotype.Component
@@ -265,6 +266,48 @@ class ProfileSessionLock(
         }
     }
 
+    internal fun isDispatchAuthorized(
+        snapshot: SessionSnapshot,
+        user: OidcUser,
+        sid: String?,
+        revocations: SessionRevocations,
+    ): Boolean {
+        if (snapshot.expiresAt?.isAfter(Instant.now()) == false) return false
+        val (subjectKey, sidKey) = revocations.revocationKeys(user, sid)
+        val issuedAt = requireNotNull(user.idToken.issuedAt).epochSecond.toString().toByteArray(Charsets.UTF_8)
+        val expectedExpiresAt = snapshot.expiresAt?.let(sessions::serializeValue) ?: ByteArray(0)
+        val authorized =
+            sessions.executeRaw(
+                RedisCallback { connection ->
+                    if (sidKey != null) {
+                        connection.scriptingCommands().eval<Long>(
+                            AUTHORIZE_DISPATCH_WITH_SID_SCRIPT,
+                            ReturnType.INTEGER,
+                            3,
+                            sessions.sessionKeyBytes(snapshot.sessionId),
+                            subjectKey.toByteArray(Charsets.UTF_8),
+                            sidKey.toByteArray(Charsets.UTF_8),
+                            issuedAt,
+                            EXPIRES_AT_FIELD,
+                            expectedExpiresAt,
+                        )
+                    } else {
+                        connection.scriptingCommands().eval<Long>(
+                            AUTHORIZE_DISPATCH_SCRIPT,
+                            ReturnType.INTEGER,
+                            2,
+                            sessions.sessionKeyBytes(snapshot.sessionId),
+                            subjectKey.toByteArray(Charsets.UTF_8),
+                            issuedAt,
+                            EXPIRES_AT_FIELD,
+                            expectedExpiresAt,
+                        )
+                    }
+                },
+            ) == 1L
+        return authorized && snapshot.expiresAt?.isAfter(Instant.now()) != false
+    }
+
     override fun destroy() {
         scheduler.shutdownNow()
     }
@@ -331,6 +374,7 @@ class ProfileSessionLock(
         val TOKEN_VERSION_FIELD: ByteArray = "sessionAttr:$TOKEN_VERSION".toByteArray(Charsets.UTF_8)
         val REFRESH_RESERVED_FIELD: ByteArray = "sessionAttr:$REFRESH_RESERVED".toByteArray(Charsets.UTF_8)
         val ISSUER_SID_FIELD: ByteArray = "sessionAttr:$ISSUER_SID".toByteArray(Charsets.UTF_8)
+        val EXPIRES_AT_FIELD: ByteArray = "sessionAttr:$EXPIRES_AT".toByteArray(Charsets.UTF_8)
 
         val RELEASE =
             DefaultRedisScript(
@@ -403,6 +447,33 @@ class ProfileSessionLock(
             end
             if redis.call('HGET', KEYS[2], ARGV[4]) ~= ARGV[5] then return 0 end
             redis.call('DEL', KEYS[2])
+            return 1
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+        val AUTHORIZE_DISPATCH_SCRIPT: ByteArray =
+            """
+            if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+            local exp = redis.call('HGET', KEYS[1], ARGV[2])
+            if ARGV[3] == '' then
+                if exp ~= false then return 0 end
+            else
+                if exp ~= ARGV[3] then return 0 end
+            end
+            local subRevokedAt = redis.call('GET', KEYS[2])
+            if subRevokedAt and tonumber(ARGV[1]) <= tonumber(subRevokedAt) then return 0 end
+            return 1
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+        val AUTHORIZE_DISPATCH_WITH_SID_SCRIPT: ByteArray =
+            """
+            if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+            local exp = redis.call('HGET', KEYS[1], ARGV[2])
+            if ARGV[3] == '' then
+                if exp ~= false then return 0 end
+            else
+                if exp ~= ARGV[3] then return 0 end
+            end
+            local subRevokedAt = redis.call('GET', KEYS[2])
+            if subRevokedAt and tonumber(ARGV[1]) <= tonumber(subRevokedAt) then return 0 end
+            if redis.call('GET', KEYS[3]) ~= false then return 0 end
             return 1
             """.trimIndent().toByteArray(Charsets.UTF_8)
     }
