@@ -20,6 +20,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.mock
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -28,6 +29,7 @@ import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.http.MediaType
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.registration.ClientRegistration
+import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizedClientRepository
 import org.springframework.security.oauth2.core.OAuth2AccessToken
 import org.springframework.security.oauth2.core.OAuth2RefreshToken
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
@@ -81,6 +83,9 @@ class SessionLockConcurrencyTest(
 
     @MockitoSpyBean
     private lateinit var revocations: SessionRevocations
+
+    @MockitoSpyBean
+    private lateinit var authorizedClients: HttpSessionOAuth2AuthorizedClientRepository
 
     @BeforeEach
     fun reset() {
@@ -332,6 +337,69 @@ class SessionLockConcurrencyTest(
         postLogoutToken(logoutToken(oldSid)).andExpect(status().isOk)
         mvc.perform(get(PROFILE_PATH).cookie(secondSession)).andExpect(status().isOk)
         assertThat(refreshCalls.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun `same-cookie sid-less re-login removes stale issuer sid and reservation and ignores old sid logout`() {
+        val oldSid = UUID.randomUUID().toString()
+        val firstSession = login(oldSid)
+        val firstId = decodeSessionId(firstSession)
+        sessionRepository.executeRaw { connection ->
+            connection.hashCommands().hSet(
+                sessionRepository.sessionKeyBytes(firstId),
+                "sessionAttr:$REFRESH_RESERVED".toByteArray(Charsets.UTF_8),
+                sessionRepository.serializeValue("stale-owner"),
+            )
+        }
+        assertThat(lock.readSession(firstId)?.issuerSid).isEqualTo(oldSid)
+        assertThat(lock.readSession(firstId)?.refreshReserved).isTrue()
+
+        // Re-login with neither ID token nor loaded access token carrying a sid.
+        omitIdTokenSid = true
+        val now = Instant.now()
+        val jwtWithoutSid =
+            signed(listOf("auth-service")) {
+                claim("client_id", "web-bff")
+                claim("roles", listOf("USER"))
+                claim("amr", listOf("pwd", "mfa"))
+            }
+        val sidlessAccess = OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER, jwtWithoutSid, now, now.plusSeconds(900))
+        val sidlessClient = OAuth2AuthorizedClient(registration, SUBJECT, sidlessAccess)
+        doReturn(sidlessClient).`when`(authorizedClients).loadAuthorizedClient<OAuth2AuthorizedClient>(any(), any(), any())
+        val secondSession = loginWithCookie(firstSession, UUID.randomUUID().toString())
+        val secondId = decodeSessionId(secondSession)
+        assertThat(secondId).isNotEqualTo(firstId)
+
+        val snapshot = requireNotNull(lock.readSession(secondId))
+        assertThat(snapshot.issuerSid).isNull()
+        assertThat(snapshot.refreshReserved).isFalse()
+
+        postLogoutToken(logoutToken(oldSid)).andExpect(status().isOk)
+        mvc
+            .perform(get("/api/v1/session").cookie(secondSession))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.authenticated").value(true))
+    }
+
+    @Test
+    fun `atomic dispatch authorization rejects a session whose expiresAt has passed in Lua`() {
+        val session = login()
+        val sessionId = decodeSessionId(session)
+        val expired = Instant.now().minusSeconds(1)
+        sessionRepository.executeRaw { connection ->
+            connection.hashCommands().hSet(
+                sessionRepository.sessionKeyBytes(sessionId),
+                "sessionAttr:$EXPIRES_AT".toByteArray(Charsets.UTF_8),
+                sessionRepository.serializeValue(expired),
+            )
+        }
+        val snapshot = requireNotNull(lock.readSession(sessionId))
+        val user = mock(OidcUser::class.java)
+        val idToken = mock(org.springframework.security.oauth2.core.oidc.OidcIdToken::class.java)
+        doReturn(SUBJECT).`when`(user).subject
+        doReturn(idToken).`when`(user).idToken
+        doReturn(Instant.now().minusSeconds(60)).`when`(idToken).issuedAt
+        assertThat(lock.isDispatchAuthorized(snapshot, user, snapshot.issuerSid, revocations)).isFalse()
     }
 
     @Test

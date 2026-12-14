@@ -272,40 +272,45 @@ class ProfileSessionLock(
         sid: String?,
         revocations: SessionRevocations,
     ): Boolean {
-        if (snapshot.expiresAt?.isAfter(Instant.now()) == false) return false
         val (subjectKey, sidKey) = revocations.revocationKeys(user, sid)
         val issuedAt = requireNotNull(user.idToken.issuedAt).epochSecond.toString().toByteArray(Charsets.UTF_8)
         val expectedExpiresAt = snapshot.expiresAt?.let(sessions::serializeValue) ?: ByteArray(0)
-        val authorized =
-            sessions.executeRaw(
-                RedisCallback { connection ->
-                    if (sidKey != null) {
-                        connection.scriptingCommands().eval<Long>(
-                            AUTHORIZE_DISPATCH_WITH_SID_SCRIPT,
-                            ReturnType.INTEGER,
-                            3,
-                            sessions.sessionKeyBytes(snapshot.sessionId),
-                            subjectKey.toByteArray(Charsets.UTF_8),
-                            sidKey.toByteArray(Charsets.UTF_8),
-                            issuedAt,
-                            EXPIRES_AT_FIELD,
-                            expectedExpiresAt,
-                        )
-                    } else {
-                        connection.scriptingCommands().eval<Long>(
-                            AUTHORIZE_DISPATCH_SCRIPT,
-                            ReturnType.INTEGER,
-                            2,
-                            sessions.sessionKeyBytes(snapshot.sessionId),
-                            subjectKey.toByteArray(Charsets.UTF_8),
-                            issuedAt,
-                            EXPIRES_AT_FIELD,
-                            expectedExpiresAt,
-                        )
-                    }
-                },
-            ) == 1L
-        return authorized && snapshot.expiresAt?.isAfter(Instant.now()) != false
+        val expiresAtMillis = snapshot.expiresAt?.toEpochMilli()?.toString() ?: ""
+        val nowMillis = Instant.now().toEpochMilli().toString()
+        val expiresAtBytes = expiresAtMillis.toByteArray(Charsets.UTF_8)
+        val nowBytes = nowMillis.toByteArray(Charsets.UTF_8)
+        return sessions.executeRaw(
+            RedisCallback { connection ->
+                if (sidKey != null) {
+                    connection.scriptingCommands().eval<Long>(
+                        AUTHORIZE_DISPATCH_WITH_SID_SCRIPT,
+                        ReturnType.INTEGER,
+                        3,
+                        sessions.sessionKeyBytes(snapshot.sessionId),
+                        subjectKey.toByteArray(Charsets.UTF_8),
+                        sidKey.toByteArray(Charsets.UTF_8),
+                        issuedAt,
+                        EXPIRES_AT_FIELD,
+                        expectedExpiresAt,
+                        expiresAtBytes,
+                        nowBytes,
+                    )
+                } else {
+                    connection.scriptingCommands().eval<Long>(
+                        AUTHORIZE_DISPATCH_SCRIPT,
+                        ReturnType.INTEGER,
+                        2,
+                        sessions.sessionKeyBytes(snapshot.sessionId),
+                        subjectKey.toByteArray(Charsets.UTF_8),
+                        issuedAt,
+                        EXPIRES_AT_FIELD,
+                        expectedExpiresAt,
+                        expiresAtBytes,
+                        nowBytes,
+                    )
+                }
+            },
+        ) == 1L
     }
 
     override fun destroy() {
@@ -457,6 +462,10 @@ class ProfileSessionLock(
                 if exp ~= false then return 0 end
             else
                 if exp ~= ARGV[3] then return 0 end
+                local t = redis.call('TIME')
+                local redisNow = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+                local expiresAt = tonumber(ARGV[4])
+                if redisNow >= expiresAt or tonumber(ARGV[5]) >= expiresAt then return 0 end
             end
             local subRevokedAt = redis.call('GET', KEYS[2])
             if subRevokedAt and tonumber(ARGV[1]) <= tonumber(subRevokedAt) then return 0 end
@@ -470,6 +479,10 @@ class ProfileSessionLock(
                 if exp ~= false then return 0 end
             else
                 if exp ~= ARGV[3] then return 0 end
+                local t = redis.call('TIME')
+                local redisNow = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+                local expiresAt = tonumber(ARGV[4])
+                if redisNow >= expiresAt or tonumber(ARGV[5]) >= expiresAt then return 0 end
             end
             local subRevokedAt = redis.call('GET', KEYS[2])
             if subRevokedAt and tonumber(ARGV[1]) <= tonumber(subRevokedAt) then return 0 end
