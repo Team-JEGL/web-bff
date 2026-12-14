@@ -39,6 +39,7 @@ private val backChannelLogout = PathPatternRequestMatcher.withDefaults().matcher
 
 internal const val RETURN_TO = "bff.returnTo"
 internal const val EXPIRES_AT = "bff.expiresAt"
+internal const val TOKEN_VERSION = "bff.tokenVersion"
 internal const val LOGIN_FAILED = "/login?error=BFF_LOGIN_FAILED"
 
 @Configuration(proxyBeanMethods = false)
@@ -86,11 +87,14 @@ class SessionSecurity {
         userTokens: UserTokens,
         problems: ProblemResponses,
         revocations: SessionRevocations,
+        cookies: DefaultCookieSerializer,
     ): SecurityFilterChain {
         val csrf = HttpSessionCsrfTokenRepository().apply { setHeaderName("X-CSRF-Token") }
         return http
-            .addFilterBefore(SessionBoundary(policy, problems, revocations, authorizedClients), SecurityContextHolderFilter::class.java)
-            .authorizeHttpRequests {
+            .addFilterBefore(
+                SessionBoundary(policy, problems, revocations, authorizedClients, cookies),
+                SecurityContextHolderFilter::class.java,
+            ).authorizeHttpRequests {
                 it
                     .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
                     .permitAll()
@@ -164,6 +168,7 @@ class SessionSecurity {
         session.removeAttribute(RETURN_TO)
         session.setAttribute(SESSION_USER, userTokens.sessionUser(requireNotNull(client).accessToken.tokenValue))
         session.setAttribute(EXPIRES_AT, Instant.now().plus(policy.sessionLifetime))
+        session.setAttribute(TOKEN_VERSION, 0L)
         redirect(response, target)
     }
 }
@@ -174,6 +179,7 @@ private class SessionBoundary(
     private val problems: ProblemResponses,
     private val revocations: SessionRevocations,
     private val authorizedClients: HttpSessionOAuth2AuthorizedClientRepository,
+    private val cookies: DefaultCookieSerializer,
 ) : OncePerRequestFilter() {
     private val log = LoggerFactory.getLogger(javaClass)
     private val safeMethods = setOf("GET", "HEAD", "OPTIONS", "TRACE")
@@ -184,6 +190,9 @@ private class SessionBoundary(
         chain: FilterChain,
     ) {
         response.setHeader("Cache-Control", "no-store")
+        if (hasInvalidSessionCookie(request)) {
+            return problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
+        }
         if (request.method !in safeMethods && !allowedOrigin(request)) {
             return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_ORIGIN_NOT_ALLOWED")
         }
@@ -239,14 +248,23 @@ private class SessionBoundary(
                 request,
             ) ?: return null
         // Older sessions may carry the issuer sid only in the already verified access token.
-        return try {
-            SignedJWT.parse(client.accessToken.tokenValue).jwtClaimsSet.getStringClaim("sid")
-        } catch (_: ParseException) {
-            null
-        }
+        return accessTokenSid(client)
+    }
+
+    private fun hasInvalidSessionCookie(request: HttpServletRequest): Boolean {
+        if (!SESSION_TOKEN_REQUEST.matches(request)) return false
+        val sessions = cookies.readCookieValues(request)
+        return sessions.isNotEmpty() && (sessions.size != 1 || !SESSION_ID.matches(sessions.single()))
     }
 
     private fun allowedOrigin(request: HttpServletRequest): Boolean =
         request.getHeader("Origin")?.let { it == policy.browserOrigin.toString() }
             ?: (request.getHeader("Sec-Fetch-Site") == "same-origin")
 }
+
+internal fun accessTokenSid(client: OAuth2AuthorizedClient): String? =
+    try {
+        SignedJWT.parse(client.accessToken.tokenValue).jwtClaimsSet.getStringClaim("sid")
+    } catch (_: ParseException) {
+        null
+    }

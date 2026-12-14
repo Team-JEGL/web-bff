@@ -53,12 +53,14 @@ import java.net.URI
 import java.net.URLDecoder
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.Duration
 import java.time.Instant
 import java.util.Base64
 import java.util.Collections
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -83,6 +85,7 @@ class RelayHttpTest(
         rejectedCalls = 0
         accessExpiresIn = 900
         downstreamDelay = 0
+        refreshDelay = 0
         refreshCalls.set(0)
         onDownstream = null
         onRefresh = null
@@ -502,7 +505,6 @@ class RelayHttpTest(
     @Test
     fun `a follow sent as soon as the first response commits succeeds`(
         @Autowired context: WebApplicationContext,
-        @Autowired lock: ProfileSessionLock,
         @Autowired springSession: SessionRepositoryFilter<*>,
     ) {
         accessExpiresIn = 1
@@ -530,7 +532,7 @@ class RelayHttpTest(
                 chain.doFilter(request, probe)
             }
         val builder = webAppContextSetup(context)
-        builder.addFilters<DefaultMockMvcBuilder>(atCommit, lock, springSession)
+        builder.addFilters<DefaultMockMvcBuilder>(atCommit, springSession)
         builder.apply<DefaultMockMvcBuilder>(springSecurity())
         builder
             .build()
@@ -544,24 +546,36 @@ class RelayHttpTest(
 
     @Test
     @ExtendWith(OutputCaptureExtension::class)
-    fun `overlapping requests of one session answer 503 at once and the token is refreshed only once`(output: CapturedOutput) {
+    fun `overlapping ordinary requests succeed while overlapping refresh requests answer 503 once`(output: CapturedOutput) {
+        val ordinary = login()
+        downstreamDelay = 400
+        val ordinaryResults = concurrently(ordinary, 3) { received.isNotEmpty() }
+        assertThat(ordinaryResults.map { it.first }).containsExactly(200, 200, 200)
+        assertThat(refreshCalls.get()).isZero()
+
+        received.clear()
+        downstreamDelay = 0
         accessExpiresIn = 1
-        val session = login()
-        downstreamDelay = 1500
-        val results = concurrently(session, 3)
+        val expiring = login()
+        val refreshEntered = CountDownLatch(1)
+        refreshDelay = 1200
+        onRefresh = { refreshEntered.countDown() }
+        val results = concurrently(expiring, 3) { refreshEntered.await(3, TimeUnit.SECONDS) }
         assertThat(results.map { it.first }).containsExactly(200, 503, 503)
-        // The overlapping requests do not wait for the first one, which spends 1.5 s downstream.
-        assertThat(results.drop(1).map { it.second }).allMatch { it < 1000 }
+        assertThat(results.drop(1).map { it.second }).allMatch { it < 800 }
         assertThat(refreshCalls.get()).isEqualTo(1)
         assertThat(received).hasSize(1)
-        assertThat(output.all).contains("reason=SESSION_LOCK_BUSY").doesNotContain(session.cookie.value)
+        assertThat(output.all).contains("reason=SESSION_LOCK_BUSY").doesNotContain(expiring.cookie.value)
     }
 
     @Test
-    fun `a request whose session lease was lost does not refresh the stored token`() {
+    fun `a request whose session lock is held by another request does not refresh the stored token`() {
         val session = login()
+        val sessionId = String(Base64.getDecoder().decode(session.cookie.value), Charsets.UTF_8)
         rejectedCalls = 1
-        onDownstream = { takeSessionLocks() }
+        onDownstream = {
+            redisTemplate.opsForValue().set("web-bff:profile-lock:$sessionId", "another-request", Duration.ofMinutes(1))
+        }
         mvc
             .perform(session.request(HttpMethod.GET, "/api/v1/me/blocks"))
             .expectProblem(503, "DEPENDENCY_UNAVAILABLE", "/api/v1/me/blocks")
@@ -571,6 +585,7 @@ class RelayHttpTest(
 
         releaseSessionLocks()
         received.clear()
+        onDownstream = null
         mvc.perform(session.request(HttpMethod.GET, "/api/v1/me/blocks")).andExpect(status().isOk)
         assertThat(received.single().token).isEqualTo(original)
     }
@@ -608,6 +623,7 @@ class RelayHttpTest(
     private fun concurrently(
         session: Session,
         count: Int,
+        ready: () -> Boolean,
     ): List<Pair<Int, Long>> =
         Executors.newFixedThreadPool(count).use { executor ->
             val call =
@@ -621,9 +637,8 @@ class RelayHttpTest(
                     status to TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                 }
             val first = executor.submit(call)
-            // Let the first request take the session lock before the others arrive.
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (received.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+            while (!ready() && System.nanoTime() < deadline) Thread.sleep(10)
             val others = (2..count).map { executor.submit(call) }
             (listOf(first) + others).map { it.get(10, TimeUnit.SECONDS) }
         }
@@ -740,6 +755,9 @@ class RelayHttpTest(
         @Volatile
         private var downstreamDelay = 0L
 
+        @Volatile
+        private var refreshDelay = 0L
+
         private val refreshCalls = AtomicInteger()
 
         @Volatile
@@ -761,9 +779,10 @@ class RelayHttpTest(
         @JvmField
         val redis = RedisContainer().withExposedPorts(6379)
 
-        private val issuerServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        private val socialServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        private val contentServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val serverExecutor = Executors.newCachedThreadPool()
+        private val issuerServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
+        private val socialServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
+        private val contentServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
         private val issuer = "http://127.0.0.1:${issuerServer.address.port}"
         private val keyFile = Files.createTempFile("bff-relay-test", ".jwk")
 
@@ -792,6 +811,7 @@ class RelayHttpTest(
             if (refresh) {
                 refreshCalls.incrementAndGet()
                 onRefresh?.invoke()
+                if (refreshDelay > 0) Thread.sleep(refreshDelay)
             }
             if (!refresh) {
                 val digest = MessageDigest.getInstance("SHA-256").digest(fields.getValue("code_verifier").toByteArray())
@@ -932,6 +952,7 @@ class RelayHttpTest(
         @AfterAll
         fun stopServers() {
             listOf(issuerServer, socialServer, contentServer).forEach { it.stop(0) }
+            serverExecutor.shutdownNow()
             Files.deleteIfExists(keyFile)
         }
     }

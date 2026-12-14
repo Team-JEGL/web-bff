@@ -62,12 +62,14 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
+import java.util.Collections
 import java.util.Date
 import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -322,20 +324,35 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `profile keeps the session during OP transport failure timeout and 5xx`() {
-        for (fault in listOf(RefreshFault.DISCONNECTED, RefreshFault.TIMEOUT, RefreshFault.SERVER_ERROR)) {
+    fun `profile requires re-authentication and never reuses a rotated token when OP response is lost or 5xx`() {
+        val faults =
+            listOf(
+                RefreshFault.ROTATED_THEN_DISCONNECTED,
+                RefreshFault.ROTATED_THEN_TIMEOUT,
+                RefreshFault.DISCONNECTED,
+                RefreshFault.TIMEOUT,
+                RefreshFault.SERVER_ERROR,
+            )
+        for (fault in faults) {
+            spentRefreshTokens.clear()
+            reusedRefreshTokens.clear()
             val callback = attemptLogin(accessLifetime = 1).second
             val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
             refreshFault = fault
+            val calls = refreshCalls
             try {
                 mvc
                     .perform(get(PROFILE_PATH).cookie(signedIn))
-                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
-                mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(true))
+                    .expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+                mvc.perform(get("/api/v1/session").cookie(signedIn)).andExpect(jsonPath("$.authenticated").value(false))
             } finally {
                 refreshFault = null
             }
-            mvc.perform(get(PROFILE_PATH).cookie(signedIn)).andExpect(status().isOk)
+            mvc
+                .perform(get(PROFILE_PATH).cookie(signedIn))
+                .expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+            assertThat(refreshCalls).isEqualTo(calls + 1)
+            assertThat(reusedRefreshTokens).isEmpty()
         }
     }
 
@@ -349,7 +366,7 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `profile bounds a stalled downstream response and excludes overlapping requests`() {
+    fun `profile bounds a stalled downstream response without blocking other requests on the same session`() {
         val signedIn =
             cookie(
                 attemptLogin()
@@ -364,9 +381,7 @@ class SessionHttpTest(
             Executors.newSingleThreadExecutor().use { executor ->
                 val first = executor.submit<ResultActions> { mvc.perform(get(PROFILE_PATH).cookie(signedIn)) }
                 assertThat(stall.entered.await(3, TimeUnit.SECONDS)).isTrue()
-                mvc
-                    .perform(get(PROFILE_PATH).cookie(signedIn))
-                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
+                mvc.perform(get(PROFILE_PATH).cookie(signedIn)).andExpect(status().isOk)
                 first.get(7, TimeUnit.SECONDS).expectProblem(503, "DEPENDENCY_UNAVAILABLE", PROFILE_PATH)
             }
         } finally {
@@ -426,6 +441,22 @@ class SessionHttpTest(
                     .header("X-CSRF-Token", csrf),
             ).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
         mvc.perform(get(PROFILE_PATH).cookie(other)).andExpect(status().isOk)
+    }
+
+    @Test
+    fun `back-channel logout arriving mid-refresh prevents saving rotated tokens and downstream calls`() {
+        val sid = UUID.randomUUID().toString()
+        val callback = attemptLogin(accessLifetime = 1, sid = sid).second
+        val target = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+        val before = profileCalls.get()
+        onRefresh = { postLogoutToken(logoutToken(sid = sid)).andExpect(status().isOk) }
+        try {
+            mvc.perform(get(PROFILE_PATH).cookie(target)).expectProblem(401, "BFF_SESSION_REQUIRED", PROFILE_PATH)
+        } finally {
+            onRefresh = null
+        }
+        assertThat(profileCalls.get()).isEqualTo(before)
+        mvc.perform(get("/api/v1/session").cookie(target)).andExpect(jsonPath("$.authenticated").value(false))
     }
 
     @Test
@@ -651,6 +682,8 @@ class SessionHttpTest(
         DISCONNECTED,
         TIMEOUT,
         SERVER_ERROR,
+        ROTATED_THEN_DISCONNECTED,
+        ROTATED_THEN_TIMEOUT,
     }
 
     private class ProfileStall {
@@ -709,6 +742,13 @@ class SessionHttpTest(
         @Volatile
         private var stalledProfile: ProfileStall? = null
 
+        @Volatile
+        private var onRefresh: (() -> Unit)? = null
+
+        private val profileCalls = AtomicInteger()
+        private val spentRefreshTokens: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+        private val reusedRefreshTokens: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
         private val signingKey = RSAKeyGenerator(2048).keyID("issuer").generate()
         private val untrustedKey = RSAKeyGenerator(2048).keyID(signingKey.keyID).generate()
         private val assertionKey = RSAKeyGenerator(2048).keyID("test-client").algorithm(JWSAlgorithm.RS256).generate()
@@ -717,7 +757,8 @@ class SessionHttpTest(
         @JvmField
         val redis = RedisContainer().withExposedPorts(6379)
 
-        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val serverExecutor = Executors.newCachedThreadPool()
+        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
         private val issuer = "http://127.0.0.1:${server.address.port}"
         private val keyFile = Files.createTempFile("bff-test", ".jwk")
 
@@ -807,24 +848,9 @@ class SessionHttpTest(
         ) {
             val refresh = fields["refresh_token"]
             refreshCalls++
-            when (refreshFault) {
-                RefreshFault.DISCONNECTED -> {
-                    return exchange.close()
-                }
-
-                RefreshFault.TIMEOUT -> {
-                    Thread.sleep(6000)
-                    return exchange.close()
-                }
-
-                RefreshFault.SERVER_ERROR -> {
-                    return exchange.json("""{"error":"invalid_grant"}""", 503)
-                }
-
-                else -> {
-                    Unit
-                }
-            }
+            if (refresh != null && refresh in spentRefreshTokens) reusedRefreshTokens += refresh
+            onRefresh?.invoke()
+            if (applyRefreshFault(exchange, refresh)) return
             if (refresh !in setOf("mock-refresh", "mock-rotated-refresh") ||
                 !validAssertion(fields) ||
                 refreshFault == RefreshFault.INVALID_GRANT
@@ -848,13 +874,45 @@ class SessionHttpTest(
             )
         }
 
+        private fun applyRefreshFault(
+            exchange: HttpExchange,
+            refresh: String?,
+        ): Boolean {
+            if (refreshFault == RefreshFault.ROTATED_THEN_DISCONNECTED || refreshFault == RefreshFault.ROTATED_THEN_TIMEOUT) {
+                if (refresh != null) spentRefreshTokens += refresh
+            }
+            return when (refreshFault) {
+                RefreshFault.DISCONNECTED, RefreshFault.ROTATED_THEN_DISCONNECTED -> {
+                    exchange.close()
+                    true
+                }
+
+                RefreshFault.TIMEOUT, RefreshFault.ROTATED_THEN_TIMEOUT -> {
+                    Thread.sleep(6000)
+                    exchange.close()
+                    true
+                }
+
+                RefreshFault.SERVER_ERROR -> {
+                    exchange.json("""{"error":"invalid_grant"}""", 503)
+                    true
+                }
+
+                else -> {
+                    false
+                }
+            }
+        }
+
         private fun profile(exchange: HttpExchange) {
-            stalledProfile?.let {
-                it.entered.countDown()
-                it.release.await(8, TimeUnit.SECONDS)
+            val stall = stalledProfile
+            if (stall != null && stall.entered.count > 0) {
+                stall.entered.countDown()
+                stall.release.await(8, TimeUnit.SECONDS)
                 exchange.close()
                 return
             }
+            profileCalls.incrementAndGet()
             val headers = exchange.requestHeaders
             val bearer = headers.getFirst("Authorization")
             check(bearer != null && bearer.startsWith("Bearer ey") && exchange.requestURI.rawQuery == null)
@@ -1006,6 +1064,7 @@ class SessionHttpTest(
         @AfterAll
         fun stopIssuer() {
             server.stop(0)
+            serverExecutor.shutdownNow()
             Files.deleteIfExists(keyFile)
         }
     }
