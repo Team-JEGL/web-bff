@@ -39,6 +39,11 @@ internal const val CONTENT_LIKE = "$CONTENT_ID/like"
 internal const val CONTENT_REVIEWS = "$CONTENT_ID/reviews"
 internal const val CONTENT_REVIEW = "$CONTENT_REVIEWS/{reviewId}"
 
+internal const val DEFAULT_RESPONSE_BYTES = 256 * 1024
+
+// Jackson UTF-8: up to six bytes per code point (escaped control character), plus fixed fields and page envelope.
+internal const val REVIEW_PAGE_BYTES = 100 * (2000 * 6 + 512) + 256
+
 private val CURSOR_PAGE = setOf("cursor", "limit")
 private val NUMBER_PAGE = setOf("page", "size")
 
@@ -56,6 +61,7 @@ internal data class RelayRoute(
     val query: Set<String> = emptySet(),
     val body: MediaType? = null,
     val requestHeaders: Set<String> = emptySet(),
+    val maxSuccessBytes: Int = DEFAULT_RESPONSE_BYTES,
 ) {
     val matcher: PathPatternRequestMatcher = PathPatternRequestMatcher.withDefaults().matcher(method, path)
 }
@@ -110,7 +116,16 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             requestHeaders = setOf(HttpHeaders.IF_MATCH),
         ),
         RelayRoute("getContentLike", HttpMethod.GET, CONTENT_LIKE, RelayService.CONTENT, CATALOG_READ, OK),
-        RelayRoute("listContentUserReviews", HttpMethod.GET, CONTENT_REVIEWS, RelayService.CONTENT, CATALOG_READ, OK, NUMBER_PAGE),
+        RelayRoute(
+            "listContentUserReviews",
+            HttpMethod.GET,
+            CONTENT_REVIEWS,
+            RelayService.CONTENT,
+            CATALOG_READ,
+            OK,
+            NUMBER_PAGE,
+            maxSuccessBytes = REVIEW_PAGE_BYTES,
+        ),
         RelayRoute("getContentUserReview", HttpMethod.GET, CONTENT_REVIEW, RelayService.CONTENT, CATALOG_READ, OK),
         RelayRoute(
             "listCategories",

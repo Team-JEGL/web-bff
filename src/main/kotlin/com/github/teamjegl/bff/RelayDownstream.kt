@@ -133,7 +133,7 @@ class RelayDownstream(
         response: ClientHttpResponse,
         secrets: List<String>,
     ): ResponseEntity<ByteArray> {
-        val source = parseBody(response, MediaType.APPLICATION_JSON) ?: return unavailable()
+        val source = parseBody(response, MediaType.APPLICATION_JSON, call.route.maxSuccessBytes) ?: return unavailable()
         val json = mapper.writeValueAsString(source)
         val etag = response.headers.getFirst(HttpHeaders.ETAG)?.takeIf { ENTITY_TAG.matches(it) }
         val location =
@@ -170,10 +170,12 @@ class RelayDownstream(
     private fun parseBody(
         response: ClientHttpResponse,
         type: MediaType,
+        limit: Int = DEFAULT_RESPONSE_BYTES,
     ): ObjectNode? {
         if (response.headers.contentType?.isCompatibleWith(type) != true) return null
-        val bytes = response.body.readNBytes(MAX_RESPONSE_BYTES + 1)
-        return if (bytes.size > MAX_RESPONSE_BYTES) null else mapper.readTree(bytes) as? ObjectNode
+        if (response.headers.contentLength > limit) return null
+        val bytes = response.body.readNBytes(limit + 1)
+        return if (bytes.size > limit) null else mapper.readTree(bytes) as? ObjectNode
     }
 
     private fun leaks(
@@ -184,7 +186,6 @@ class RelayDownstream(
     private fun unavailable(): ResponseEntity<ByteArray> = ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build()
 
     private companion object {
-        const val MAX_RESPONSE_BYTES = 256 * 1024
         val ENTITY_TAG = Regex("^(W/)?\"[\\x21\\x23-\\x7e]{1,128}\"$")
         val CONTENT_LOCATION = Regex("^/api/v1/contents/$UUID7_PATTERN$")
 

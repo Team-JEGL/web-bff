@@ -84,7 +84,7 @@ auth-service는 이 scope에 audience `social-service`·`content-service`를 매
 BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경로의 scope가 있을 때만 토큰을 보낸다.
 조건이 맞지 않으면 하위 호출 없이 403 `BFF_FORBIDDEN`을 반환한다.
 
-경로 변수(`userId`, `contentId`)는 소문자 UUID v7이어야 하고, 계약에 있는 쿼리 파라미터와 헤더만 전달한다.
+경로 변수(`userId`, `contentId`, `reviewId`)는 소문자 UUID v7이어야 하고, 계약에 있는 쿼리 파라미터와 헤더만 전달한다.
 상태 변경 요청에는 프로필과 같은 Origin·`X-CSRF-Token` 검사를 적용한다. 쿠키나 CSRF 헤더는 하위로 보내지 않는다.
 성공 응답은 JSON 객체만 전달하고 `ETag`와 content-service의 `Location`만 넘긴다.
 하위 4xx는 계약 Problem 스키마로 검사한다. 필드 타입·형식·길이가 맞고 `errors` 항목이 정확히 FieldError(`pointer`, `code`, `detail`)일 때만
@@ -92,6 +92,27 @@ BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경
 5xx, 형식이 맞지 않는 응답, 세션 토큰이 섞인 응답, 연결 실패는 하위 세부 정보 없이 503 `DEPENDENCY_UNAVAILABLE`로 반환한다.
 base URL을 지정하지 않은 서비스의 경로도 503을 반환한다. 토큰 갱신, 401 재시도와 세션 직렬화는 프로필 경로와 같다.
 관리자 경로(카테고리 관리, 검수)와 데스크톱 Bearer 경로는 열지 않는다.
+
+### E4-01 좋아요와 후기 조회
+
+`GET /api/v1/contents/{contentId}` 아래의 `/like`, `/reviews`, `/reviews/{reviewId}`는
+`content.catalog:read`를 사용한다. 목록만 `page`와 `size`를 전달하고 값 검증은 content-service에 맡긴다.
+후기 상세의 `ETag`와 열람자에게 보이는 목록 및 합계를 그대로 전달한다.
+
+브라우저용 web-bff OpenAPI 초안에는 이 세 경로의 별도 UUID 오류 규정이 없다.
+기존 BFF 중계 정책에 따라 경로에 매칭된 요청에서 소문자 UUID v7 형식이 틀리면 하위 호출 전에
+400 `VALIDATION_FAILED`를 반환한다. content-service에 직접 요청하면 잘못된 ID도 404로 처리한다.
+형식이 유효해도 없거나 숨겨진 후기, 다른 콘텐츠에 속한 후기는 하위 404 `CONTENT_REVIEW_NOT_FOUND`를 유지한다.
+
+후기 목록의 200 응답만 최대 1,251,456바이트까지 읽는다. Jackson 3.1.8의 기본 UTF-8 출력에서
+한 코드 포인트는 최대 4바이트이고 제어 문자의 JSON 이스케이프는 최대 6바이트다.
+후기마다 본문 외에 UUID 3개, 작성자 유형, 공개 범위, 버전, 시각 2개, 키와 구분자에 512바이트를 잡고
+페이지 외곽과 숫자 4개에 256바이트를 더했다. 계산식은 `100 × (2,000 × 6 + 512) + 256`이다.
+다른 중계 성공 및 Problem 본문은 기존 256 KiB 제한을 유지한다. 길이 헤더가 없어도 상한보다
+한 바이트까지만 더 읽고 초과하면 503으로 처리한다.
+
+모의 서버 검증은 세션별 위임과 응답 보존을 다룬다. 실제 팔로우·차단 판정, DB 집계, 콘텐츠와 후기의
+소속 검사, 페이지 값 검증은 content-service의 책임이며 이 테스트에서 실행하지 않는다.
 
 `./gradlew build`는 Redis Testcontainers와 모의 OIDC 발급자 통합 테스트,
 ktlint, detekt, Kover 커버리지 검사를 실행한다.
