@@ -34,6 +34,8 @@ internal const val BLOCKS = "/api/v1/me/blocks"
 internal const val BLOCK_USER = "/api/v1/me/blocks/{userId}"
 internal const val CONTENTS = "/api/v1/contents"
 internal const val CONTENT_ID = "/api/v1/contents/{contentId}"
+internal const val CONTENT_CHILDREN = "$CONTENT_ID/children"
+internal const val TAGS = "/api/v1/tags"
 internal const val CATEGORIES = "/api/v1/categories"
 
 private val CURSOR_PAGE = setOf("cursor", "limit")
@@ -86,6 +88,16 @@ internal val RELAY_ROUTES: List<RelayRoute> =
         social("blockUser", HttpMethod.PUT, BLOCK_USER),
         social("unblockUser", HttpMethod.DELETE, BLOCK_USER),
         RelayRoute(
+            "searchContents",
+            HttpMethod.GET,
+            CONTENTS,
+            RelayService.CONTENT,
+            CATALOG_READ,
+            OK,
+            NUMBER_PAGE + setOf("query", "categoryKey", "tag", "parentId", "mine", "sort"),
+        ),
+        RelayRoute("searchTags", HttpMethod.GET, TAGS, RelayService.CONTENT, CATALOG_READ, OK, setOf("prefix", "limit")),
+        RelayRoute(
             "registerContent",
             HttpMethod.POST,
             CONTENTS,
@@ -96,6 +108,7 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             requestHeaders = setOf(IDEMPOTENCY_KEY),
         ),
         RelayRoute("getContent", HttpMethod.GET, CONTENT_ID, RelayService.CONTENT, CATALOG_READ, OK),
+        RelayRoute("listContentChildren", HttpMethod.GET, CONTENT_CHILDREN, RelayService.CONTENT, CATALOG_READ, OK, NUMBER_PAGE),
         RelayRoute(
             "updateContent",
             HttpMethod.PATCH,
