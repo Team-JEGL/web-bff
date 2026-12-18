@@ -80,6 +80,8 @@ class RelayHttpTest(
     fun reset() {
         received.clear()
         stub = null
+        issuerSubject = SUBJECT
+        viewerStub = null
         accessScope = ALL_SCOPES
         accessAudience = listOf("user-service", "social-service", "content-service")
         rejectedCalls = 0
@@ -137,6 +139,191 @@ class RelayHttpTest(
             assertThat(sent.audience).contains("social-service")
             assertThat(sent.forbiddenHeaders).isEmpty()
             assertThat(sent.token).isNotEqualTo("browser").startsWith("ey")
+        }
+    }
+
+    @org.junit.jupiter.api.Nested
+    inner class PreferenceReads {
+        private val reviews = "/api/v1/contents/$CONTENT/reviews"
+
+        @Test
+        fun `review page byte boundary applies to fixed length and chunked responses`() {
+            val session = login()
+            val page = """{"items":[],"page":{"number":0,"size":100,"totalElements":0,"totalPages":0}}"""
+            for (chunked in listOf(false, true)) {
+                for (size in listOf(REVIEW_PAGE_BYTES - 1, REVIEW_PAGE_BYTES, REVIEW_PAGE_BYTES + 1)) {
+                    stub = Stub(200, "application/json", page.padEnd(size), chunked)
+                    val result = mvc.perform(session.request(HttpMethod.GET, reviews))
+                    if (size > REVIEW_PAGE_BYTES) {
+                        result.expectProblem(503, "DEPENDENCY_UNAVAILABLE", reviews)
+                    } else {
+                        result.andExpect(status().isOk).andExpect(content().string(page))
+                    }
+                }
+            }
+        }
+
+        @Test
+        fun `ordinary successes and review problems retain the original byte boundary`() {
+            val session = login()
+            val problem =
+                """{"type":"urn:team-jegl:problem:validation-failed","title":"Bad Request","status":400,""" +
+                    """"code":"VALIDATION_FAILED","traceId":"0123456789abcdef0123456789abcdef","instance":"/internal"}"""
+            val base = "/api/v1/contents/$CONTENT"
+            val limit = 256 * 1024
+            val categories = """{"items":[],"page":{"number":0,"size":20,"totalElements":0,"totalPages":0}}"""
+            val like = """{"contentId":"$CONTENT","liked":false,"likeCount":0}"""
+            val detail = ReviewFixtures.json(ReviewFixtures.review(CONTENT, OTHER, SUBJECT))
+            val cases =
+                listOf(
+                    "/api/v1/categories" to Stub(200, "application/json", categories),
+                    "$base/like" to Stub(200, "application/json", like),
+                    "$reviews/$OTHER" to Stub(200, "application/json", detail),
+                    reviews to Stub(400, "application/problem+json", problem),
+                )
+            for ((path, response) in cases) {
+                for (chunked in listOf(false, true)) {
+                    stub = response.copy(body = response.body.padEnd(limit), chunked = chunked)
+                    mvc.perform(session.request(HttpMethod.GET, path)).andExpect(status().`is`(response.status))
+                    stub = response.copy(body = response.body.padEnd(limit + 1), chunked = chunked)
+                    mvc.perform(session.request(HttpMethod.GET, path)).expectProblem(503, "DEPENDENCY_UNAVAILABLE", path)
+                }
+            }
+        }
+
+        @Test
+        fun `two sessions see only their own delegated review page and totals`() {
+            val first = login()
+            issuerSubject = OTHER
+            val second = login()
+            val review = ReviewFixtures.json(ReviewFixtures.review(CONTENT, OTHER, SUBJECT))
+            val visible = """{"items":[$review],"page":{"number":0,"size":20,"totalElements":1,"totalPages":1}}"""
+            val hidden = """{"items":[],"page":{"number":0,"size":20,"totalElements":0,"totalPages":0}}"""
+            viewerStub = { subject ->
+                Stub(200, "application/json", if (subject == SUBJECT) visible else hidden)
+            }
+            for ((session, page) in listOf(first to visible, second to hidden, first to visible)) {
+                mvc
+                    .perform(session.request(HttpMethod.GET, reviews).param("viewer", SUBJECT))
+                    .andExpect(status().isOk)
+                    .andExpect(content().string(page))
+            }
+            assertThat(received.map { it.query }).containsOnlyNulls()
+            assertThat(received.map { it.token }.distinct()).hasSize(2)
+        }
+
+        @Test
+        fun `maximum multilingual review page survives relay`() {
+            val session = login()
+            for (text in listOf("한界😀\u0001\n\\\"é".repeat(250), "\u0001".repeat(2000))) {
+                val page = ReviewFixtures.maximumPage(CONTENT, text)
+                stub = Stub(200, "application/json", page)
+                mvc
+                    .perform(session.request(HttpMethod.GET, reviews).param("size", "100"))
+                    .andExpect(status().isOk)
+                    .andExpect(content().json(page, org.springframework.test.json.JsonCompareMode.STRICT))
+            }
+        }
+
+        @Test
+        fun `preference reads preserve viewer specific results and filtered totals`() {
+            accessScope = ALL_SCOPES.replace("content.catalog:write", "")
+            val session = login()
+            val review = ReviewFixtures.json(ReviewFixtures.review(CONTENT, OTHER, SUBJECT))
+            val page = """{"items":[$review],"page":{"number":1,"size":2,"totalElements":3,"totalPages":2}}"""
+            val cases =
+                listOf(
+                    Triple("like", null, """{"contentId":"$CONTENT","liked":true,"likeCount":7}"""),
+                    Triple("reviews", "page=1&size=2", page),
+                    Triple("reviews/$OTHER", null, review),
+                )
+            for ((suffix, query, body) in cases) {
+                val path = "/api/v1/contents/$CONTENT/$suffix"
+                val etag = if (suffix == "reviews/$OTHER") "\"1\"" else null
+                stub = Stub(200, "application/json", body, etag = etag)
+                val result =
+                    mvc
+                        .perform(
+                            session
+                                .request(HttpMethod.GET, path)
+                                .param("page", "1")
+                                .param("size", "2")
+                                .param("viewer", OTHER),
+                        ).andExpect(status().isOk)
+                        .andExpect(content().string(body))
+                if (etag != null) result.andExpect(header().string("ETag", etag))
+                received.last().let {
+                    assertThat(it.service).isEqualTo("content")
+                    assertThat(it.method).isEqualTo("GET")
+                    assertThat(it.path).isEqualTo(path)
+                    assertThat(it.query).isEqualTo(query)
+                    assertThat(it.audience).contains("content-service")
+                }
+            }
+            assertThat(received).hasSize(cases.size)
+        }
+
+        @Test
+        fun `preference reads require a session and catalog read delegation to content service`() {
+            val base = "/api/v1/contents/$CONTENT"
+            accessScope = ALL_SCOPES.replace("content.catalog:read", "")
+            val missingScope = login()
+            accessScope = ALL_SCOPES
+            accessAudience = listOf("user-service", "social-service")
+            val missingAudience = login()
+            for (path in listOf("$base/like", "$base/reviews", "$base/reviews/$OTHER")) {
+                mvc.perform(get(path)).expectProblem(401, "BFF_SESSION_REQUIRED", path)
+                mvc.perform(missingScope.request(HttpMethod.GET, path)).expectProblem(403, "BFF_FORBIDDEN", path)
+                mvc.perform(missingAudience.request(HttpMethod.GET, path)).expectProblem(403, "BFF_FORBIDDEN", path)
+            }
+            assertThat(received).isEmpty()
+        }
+
+        @Test
+        fun `preference paths validate both UUIDs before relay`() {
+            val session = login()
+            val invalid = "/api/v1/contents/bad"
+            val detail = "/api/v1/contents/$CONTENT/reviews/${OTHER.uppercase()}"
+            for (path in listOf("$invalid/like", "$invalid/reviews", "$invalid/reviews/$OTHER", detail)) {
+                mvc.perform(session.request(HttpMethod.GET, path)).expectProblem(400, "VALIDATION_FAILED", path)
+            }
+            assertThat(received).isEmpty()
+        }
+
+        @Test
+        fun `hidden review returns generic 404 and list validation errors retain contract codes`() {
+            val session = login()
+            val cases =
+                listOf(
+                    "$reviews/$OTHER" to null,
+                    "/api/v1/contents/$SUBJECT/reviews/$OTHER" to null,
+                    reviews to "size=0",
+                    reviews to "size=101",
+                    reviews to "page=-1",
+                    reviews to "page=abc",
+                )
+            for ((path, query) in cases) {
+                val status = if (query == null) 404 else 400
+                val code = if (query == null) "CONTENT_REVIEW_NOT_FOUND" else "VALIDATION_FAILED"
+                val type = "urn:team-jegl:problem:${code.lowercase().replace('_', '-')}"
+                stub =
+                    Stub(
+                        status,
+                        "application/problem+json",
+                        """
+                        {"type":"$type","title":"Error","status":$status,"code":"$code",
+                        "traceId":"0123456789abcdef0123456789abcdef","instance":"/internal","reason":"blocked"}
+                        """.trimIndent(),
+                    )
+                val request = session.request(HttpMethod.GET, path)
+                if (query != null) request.param(query.substringBefore('='), query.substringAfter('='))
+                mvc
+                    .perform(request)
+                    .expectProblem(status, code, path)
+                    .andExpect(jsonPath("$.reason").doesNotExist())
+                assertThat(received.last().path).isEqualTo(path)
+                assertThat(received.last().query).isEqualTo(query)
+            }
         }
     }
 
@@ -266,6 +453,11 @@ class RelayHttpTest(
                 HttpMethod.GET to "/api/v1/me/groups",
                 HttpMethod.PATCH to "/api/v1/me/following/$OTHER",
                 HttpMethod.DELETE to "/api/v1/contents/$CONTENT",
+                HttpMethod.PUT to "/api/v1/contents/$CONTENT/like",
+                HttpMethod.DELETE to "/api/v1/contents/$CONTENT/like",
+                HttpMethod.POST to "/api/v1/contents/$CONTENT/reviews",
+                HttpMethod.PATCH to "/api/v1/contents/$CONTENT/reviews/$OTHER",
+                HttpMethod.DELETE to "/api/v1/contents/$CONTENT/reviews/$OTHER",
             )
         for ((method, path) in hidden) {
             mvc.perform(session.request(method, path)).andExpect(status().`is`(403)).andExpect(jsonPath("$.code").value("BFF_FORBIDDEN"))
@@ -712,6 +904,8 @@ class RelayHttpTest(
         val status: Int,
         val type: String,
         val body: String,
+        val chunked: Boolean = false,
+        val etag: String? = null,
     )
 
     private data class Received(
@@ -741,6 +935,12 @@ class RelayHttpTest(
 
         @Volatile
         private var stub: Stub? = null
+
+        @Volatile
+        private var issuerSubject = SUBJECT
+
+        @Volatile
+        private var viewerStub: ((String) -> Stub)? = null
 
         @Volatile
         private var accessScope = ALL_SCOPES
@@ -866,8 +1066,9 @@ class RelayHttpTest(
                 rejectedCalls--
                 return exchange.json("""{"code":"AUTH_UNAUTHENTICATED"}""", 401, "application/problem+json")
             }
-            stub?.let {
-                return exchange.json(it.body.replace(ECHO_TOKEN, """{"leak":"$bearer"}"""), it.status, it.type)
+            (viewerStub?.invoke(claims["sub"].toString()) ?: stub)?.let {
+                if (it.etag != null) exchange.responseHeaders.set("ETag", it.etag)
+                return exchange.json(it.body.replace(ECHO_TOKEN, """{"leak":"$bearer"}"""), it.status, it.type, it.chunked)
             }
             exchange.responseHeaders.set("X-Internal", "pod-7")
             exchange.responseHeaders.set("Set-Cookie", "upstream=hidden")
@@ -899,7 +1100,7 @@ class RelayHttpTest(
                 JWTClaimsSet
                     .Builder()
                     .issuer(issuer)
-                    .subject(SUBJECT)
+                    .subject(issuerSubject)
                     .issueTime(Date.from(now))
                     .expirationTime(Date.from(now.plusSeconds(900)))
                     .claims()
@@ -923,10 +1124,11 @@ class RelayHttpTest(
             body: String,
             status: Int = 200,
             mediaType: String = "application/json",
+            chunked: Boolean = false,
         ) {
             val bytes = body.toByteArray()
             responseHeaders.set("Content-Type", mediaType)
-            sendResponseHeaders(status, bytes.size.toLong())
+            sendResponseHeaders(status, if (chunked) 0 else bytes.size.toLong())
             responseBody.use { it.write(bytes) }
         }
 
