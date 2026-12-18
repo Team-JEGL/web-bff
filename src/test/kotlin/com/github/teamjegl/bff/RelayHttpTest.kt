@@ -140,6 +140,98 @@ class RelayHttpTest(
         }
     }
 
+    @org.junit.jupiter.api.Nested
+    inner class PreferenceReads {
+        @Test
+        fun `preference reads preserve viewer specific results and filtered totals`() {
+            accessScope = ALL_SCOPES.replace("content.catalog:write", "")
+            val session = login()
+            val review = """{"reviewId":"$OTHER","contentId":"$CONTENT","visibility":"FOLLOWERS","body":"visible"}"""
+            val page = """{"items":[$review],"page":{"number":1,"size":2,"totalElements":3,"totalPages":2}}"""
+            val cases =
+                listOf(
+                    Triple("like", null, """{"contentId":"$CONTENT","liked":true,"likeCount":7}"""),
+                    Triple("reviews", "page=1&size=2", page),
+                    Triple("reviews/$OTHER", null, review),
+                )
+            for ((suffix, query, body) in cases) {
+                val path = "/api/v1/contents/$CONTENT/$suffix"
+                stub = Stub(200, "application/json", body)
+                mvc
+                    .perform(
+                        session
+                            .request(HttpMethod.GET, path)
+                            .param("page", "1")
+                            .param("size", "2")
+                            .param("viewer", OTHER),
+                    ).andExpect(status().isOk)
+                    .andExpect(content().string(body))
+                received.last().let {
+                    assertThat(it.service).isEqualTo("content")
+                    assertThat(it.method).isEqualTo("GET")
+                    assertThat(it.path).isEqualTo(path)
+                    assertThat(it.query).isEqualTo(query)
+                    assertThat(it.audience).contains("content-service")
+                }
+            }
+            assertThat(received).hasSize(cases.size)
+        }
+
+        @Test
+        fun `preference reads require a session and catalog read delegation to content service`() {
+            val base = "/api/v1/contents/$CONTENT"
+            accessScope = ALL_SCOPES.replace("content.catalog:read", "")
+            val missingScope = login()
+            accessScope = ALL_SCOPES
+            accessAudience = listOf("user-service", "social-service")
+            val missingAudience = login()
+            for (path in listOf("$base/like", "$base/reviews", "$base/reviews/$OTHER")) {
+                mvc.perform(get(path)).expectProblem(401, "BFF_SESSION_REQUIRED", path)
+                mvc.perform(missingScope.request(HttpMethod.GET, path)).expectProblem(403, "BFF_FORBIDDEN", path)
+                mvc.perform(missingAudience.request(HttpMethod.GET, path)).expectProblem(403, "BFF_FORBIDDEN", path)
+            }
+            assertThat(received).isEmpty()
+        }
+
+        @Test
+        fun `preference paths validate both UUIDs before relay`() {
+            val session = login()
+            val invalid = "/api/v1/contents/bad"
+            val detail = "/api/v1/contents/$CONTENT/reviews/${OTHER.uppercase()}"
+            for (path in listOf("$invalid/like", "$invalid/reviews", "$invalid/reviews/$OTHER", detail)) {
+                mvc.perform(session.request(HttpMethod.GET, path)).expectProblem(400, "VALIDATION_FAILED", path)
+            }
+            assertThat(received).isEmpty()
+        }
+
+        @Test
+        fun `hidden review returns generic 404 and list validation errors retain contract codes`() {
+            val session = login()
+            val reviews = "/api/v1/contents/$CONTENT/reviews"
+            val cases =
+                listOf(
+                    Triple("$reviews/$OTHER", 404, "CONTENT_REVIEW_NOT_FOUND"),
+                    Triple(reviews, 400, "VALIDATION_FAILED"),
+                )
+            for ((path, status, code) in cases) {
+                val type = "urn:team-jegl:problem:${code.lowercase().replace('_', '-')}"
+                stub =
+                    Stub(
+                        status,
+                        "application/problem+json",
+                        """
+                        {"type":"$type","title":"Error","status":$status,"code":"$code",
+                        "traceId":"0123456789abcdef0123456789abcdef","instance":"/internal","reason":"blocked"}
+                        """.trimIndent(),
+                    )
+                mvc
+                    .perform(session.request(HttpMethod.GET, path).param("size", "0"))
+                    .expectProblem(status, code, path)
+                    .andExpect(jsonPath("$.reason").doesNotExist())
+            }
+        }
+    }
+
     @Test
     fun `content routes forward bodies preconditions and idempotency keys and return entity tags`() {
         val session = login()
@@ -266,6 +358,11 @@ class RelayHttpTest(
                 HttpMethod.GET to "/api/v1/me/groups",
                 HttpMethod.PATCH to "/api/v1/me/following/$OTHER",
                 HttpMethod.DELETE to "/api/v1/contents/$CONTENT",
+                HttpMethod.PUT to "/api/v1/contents/$CONTENT/like",
+                HttpMethod.DELETE to "/api/v1/contents/$CONTENT/like",
+                HttpMethod.POST to "/api/v1/contents/$CONTENT/reviews",
+                HttpMethod.PATCH to "/api/v1/contents/$CONTENT/reviews/$OTHER",
+                HttpMethod.DELETE to "/api/v1/contents/$CONTENT/reviews/$OTHER",
             )
         for ((method, path) in hidden) {
             mvc.perform(session.request(method, path)).andExpect(status().`is`(403)).andExpect(jsonPath("$.code").value("BFF_FORBIDDEN"))

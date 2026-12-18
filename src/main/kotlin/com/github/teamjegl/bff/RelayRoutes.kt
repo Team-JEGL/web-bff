@@ -35,6 +35,9 @@ internal const val BLOCK_USER = "/api/v1/me/blocks/{userId}"
 internal const val CONTENTS = "/api/v1/contents"
 internal const val CONTENT_ID = "/api/v1/contents/{contentId}"
 internal const val CATEGORIES = "/api/v1/categories"
+internal const val CONTENT_LIKE = "$CONTENT_ID/like"
+internal const val CONTENT_REVIEWS = "$CONTENT_ID/reviews"
+internal const val CONTENT_REVIEW = "$CONTENT_REVIEWS/{reviewId}"
 
 private val CURSOR_PAGE = setOf("cursor", "limit")
 private val NUMBER_PAGE = setOf("page", "size")
@@ -106,6 +109,9 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             body = MediaType.parseMediaType(MERGE_PATCH),
             requestHeaders = setOf(HttpHeaders.IF_MATCH),
         ),
+        RelayRoute("getContentLike", HttpMethod.GET, CONTENT_LIKE, RelayService.CONTENT, CATALOG_READ, OK),
+        RelayRoute("listContentUserReviews", HttpMethod.GET, CONTENT_REVIEWS, RelayService.CONTENT, CATALOG_READ, OK, NUMBER_PAGE),
+        RelayRoute("getContentUserReview", HttpMethod.GET, CONTENT_REVIEW, RelayService.CONTENT, CATALOG_READ, OK),
         RelayRoute(
             "listCategories",
             HttpMethod.GET,
