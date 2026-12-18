@@ -35,6 +35,7 @@ class RelayHttp(
         CONTENTS,
         CONTENT_ID,
         CATEGORIES,
+        TAGS,
     )
     fun relay(
         @CurrentSecurityContext(expression = "authentication") authentication: OAuth2AuthenticationToken,

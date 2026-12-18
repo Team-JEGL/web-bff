@@ -17,6 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.hamcrest.Matchers.matchesPattern
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
@@ -203,12 +204,92 @@ class RelayHttpTest(
         }
     }
 
+    @Nested
+    @ExtendWith(OutputCaptureExtension::class)
+    inner class CatalogReads {
+        @Test
+        fun `catalog searches encode values preserve repeated keys and filter unrelated inputs`(output: CapturedOutput) {
+            val session = login()
+            stub = Stub(200, "application/json", """{"items":[],"page":{"number":0,"size":5,"totalElements":0,"totalPages":0}}""")
+            mvc
+                .perform(
+                    session
+                        .request(HttpMethod.GET, "/api/v1/contents")
+                        .param("query", "비밀 +&%/{x}")
+                        .param("categoryKey", "movie")
+                        .param("tag", "first", "second")
+                        .param("parentId", CONTENT)
+                        .param("mine", "true")
+                        .param("page", "0")
+                        .param("size", "5")
+                        .param("sort", "title,asc")
+                        .param("limit", "7")
+                        .param("reviewStatus", "PENDING")
+                        .header("If-Match", "ignored"),
+                ).andExpect(status().isOk)
+                .andExpect(jsonPath("$.page.size").value(5))
+            val search = received.single()
+            assertContentSearch(search)
+
+            stub = Stub(200, "application/json", """{"items":[{"tag":"music","usageCount":2}]}""")
+            mvc
+                .perform(
+                    session
+                        .request(HttpMethod.GET, "/api/v1/tags")
+                        .param("prefix", "mu+")
+                        .param("limit", "10")
+                        .param("page", "1")
+                        .param("query", "ignored"),
+                ).andExpect(status().isOk)
+                .andExpect(jsonPath("$.items[0].usageCount").value(2))
+            val tags = received.last()
+            assertThat(tags.service).isEqualTo("content")
+            assertThat(tags.path).isEqualTo("/api/v1/tags")
+            assertThat(tags.query?.split('&')).containsExactlyInAnyOrder("prefix=mu%2B", "limit=10")
+            assertThat(output.all).doesNotContain(search.token, tags.token, "비밀", "%EB%B9%84", "mu%2B")
+        }
+
+        @Test
+        fun `catalog reads require a session and mask downstream failures`(output: CapturedOutput) {
+            val session = login()
+            stub = Stub(500, "text/plain", "private-search")
+            for ((path, key) in listOf("/api/v1/contents" to "query", "/api/v1/tags" to "prefix")) {
+                mvc.perform(get(path)).expectProblem(401, "BFF_SESSION_REQUIRED", path)
+                mvc
+                    .perform(session.request(HttpMethod.GET, path).param(key, "private-search"))
+                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", path)
+            }
+            assertThat(received).hasSize(2)
+            assertThat(output.all).doesNotContain("private-search", received.first().token)
+        }
+
+        private fun assertContentSearch(search: Received) {
+            assertThat(search.service).isEqualTo("content")
+            assertThat(search.path).isEqualTo("/api/v1/contents")
+            assertThat(search.ifMatch).isNull()
+            assertThat(search.query?.split('&')).containsExactlyInAnyOrder(
+                "query=%EB%B9%84%EB%B0%80%20%2B%26%25%2F%7Bx%7D",
+                "categoryKey=movie",
+                "tag=first",
+                "tag=second",
+                "parentId=$CONTENT",
+                "mine=true",
+                "page=0",
+                "size=5",
+                "sort=title%2Casc",
+            )
+            assertThat(search.query).contains("tag=first&tag=second")
+        }
+    }
+
     @Test
     fun `a session token without the route audience or scope is never sent downstream`() {
         val cases =
             listOf(
                 Triple(ALL_SCOPES.replace("social.relationship:read", ""), HttpMethod.GET, "/api/v1/me/following"),
                 Triple(ALL_SCOPES.replace("social.relationship:write", ""), HttpMethod.PUT, "/api/v1/me/blocks/$OTHER"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/tags"),
                 Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents/$CONTENT"),
                 Triple(ALL_SCOPES.replace("content.catalog:write", ""), HttpMethod.PATCH, "/api/v1/contents/$CONTENT"),
             )
@@ -258,6 +339,7 @@ class RelayHttpTest(
         val session = login()
         val hidden =
             listOf(
+                HttpMethod.POST to "/api/v1/tags",
                 HttpMethod.POST to "/api/v1/categories",
                 HttpMethod.PATCH to "/api/v1/categories/movie",
                 HttpMethod.GET to "/api/v1/content-reviews",
