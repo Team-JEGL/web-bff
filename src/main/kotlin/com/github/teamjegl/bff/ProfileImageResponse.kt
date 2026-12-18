@@ -11,7 +11,7 @@ import java.io.IOException
 
 // Defensive read limit based on the upload contract, independent of the JSON relay limits.
 private const val MAX_IMAGE_BYTES = 5 * 1024 * 1024
-private val imageTypes = listOf(MediaType.IMAGE_JPEG, MediaType.IMAGE_PNG, MediaType.parseMediaType("image/webp"))
+internal val imageTypes = listOf(MediaType.IMAGE_JPEG, MediaType.IMAGE_PNG, MediaType.parseMediaType("image/webp"))
 
 /**
  * Consume inside RestClient.exchange. Only the status crosses the boundary on error, including

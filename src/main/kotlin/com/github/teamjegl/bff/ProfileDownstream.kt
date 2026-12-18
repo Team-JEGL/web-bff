@@ -1,5 +1,6 @@
 package com.github.teamjegl.bff
 
+import com.nimbusds.jwt.SignedJWT
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpMethod
@@ -16,6 +17,7 @@ import tools.jackson.core.JacksonException
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.databind.node.ObjectNode
 import java.net.URI
+import java.text.ParseException
 
 @Component
 class ProfileDownstream(
@@ -29,6 +31,38 @@ class ProfileDownstream(
 
     private val profile = baseUrl.resolve("/api/v1/profiles/me")
     private val client = RestClient.builder().requestFactory(oidcRequestFactory()).build()
+
+    internal fun image(
+        userId: String,
+        requester: String,
+        authorized: OAuth2AuthorizedClient,
+    ): ResponseEntity<ByteArray> {
+        val access = authorized.accessToken.tokenValue
+        // Login and rotation validate the JWT. Recheck delegation for each send, including a 401 retry.
+        val claims =
+            try {
+                SignedJWT.parse(access).jwtClaimsSet
+            } catch (_: ParseException) {
+                throw DelegationMissing()
+            }
+        val scopes = (claims.getClaim("scope") as? String)?.split(' ').orEmpty()
+        if (claims.subject != requester || "user-service" !in claims.audience.orEmpty() || "user.profile:read" !in scopes) {
+            throw DelegationMissing()
+        }
+        val request =
+            client
+                .get()
+                .uri(profile.resolve(PROFILE_IMAGE_PATH.replace("{userId}", userId)))
+                .headers {
+                    it.accept = imageTypes + MediaType.APPLICATION_PROBLEM_JSON
+                    it.setBearerAuth(access)
+                }
+        return try {
+            requireNotNull(request.exchange { _, response -> profileImageResponse(response) })
+        } catch (_: RestClientException) {
+            unavailable()
+        }
+    }
 
     fun exchange(
         method: HttpMethod,
