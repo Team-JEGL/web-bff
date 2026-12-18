@@ -78,9 +78,9 @@ import java.util.concurrent.atomic.AtomicInteger
 @Testcontainers
 @ExtendWith(OutputCaptureExtension::class)
 class SessionHttpTest(
-    @param:Autowired private val mvc: MockMvc,
+    @param:Autowired override val mvc: MockMvc,
     @param:Autowired private val registration: ClientRegistration,
-) {
+) : ProfileImageHttpTests {
     @MockitoSpyBean
     private lateinit var revocations: SessionRevocations
 
@@ -204,6 +204,45 @@ class SessionHttpTest(
         mvc
             .perform(get("/api/v1/session").cookie(signedIn))
             .andExpect(jsonPath("$.authenticated").value(false))
+    }
+
+    override fun imageLogin(
+        audience: List<String>,
+        scope: String,
+    ): Cookie {
+        imageScope = scope
+        val callback = attemptLogin(audience).second
+        return cookie(callback.andReturn().response.getHeader("Set-Cookie"))
+    }
+
+    override fun withImageServer(
+        handler: (HttpExchange) -> Unit,
+        test: () -> Unit,
+    ) {
+        val context = server.createContext(IMAGE_PATH, handler)
+        try {
+            test()
+        } finally {
+            server.removeContext(context)
+            imageScope = null
+            refreshFault = null
+        }
+    }
+
+    override fun imageRefreshCount() = refreshCalls
+
+    override fun dropImageScope() {
+        imageScope = null
+    }
+
+    override fun changeImageSubject() {
+        refreshFault = RefreshFault.WRONG_SUBJECT
+    }
+
+    override fun verifyImageToken(token: String) {
+        val jwt = SignedJWT.parse(token)
+        assertThat(jwt.verify(RSASSAVerifier(signingKey.toRSAPublicKey()))).isTrue()
+        assertThat(jwt.jwtClaimsSet.subject).isEqualTo(SUBJECT)
     }
 
     @Test
@@ -695,6 +734,7 @@ class SessionHttpTest(
     private enum class RefreshFault {
         INVALID_GRANT,
         WRONG_AUDIENCE,
+        WRONG_SUBJECT,
         DISCONNECTED,
         TIMEOUT,
         SERVER_ERROR,
@@ -716,6 +756,10 @@ class SessionHttpTest(
 
     companion object {
         private const val PROFILE_PATH = "/api/v1/me/profile"
+
+        @Volatile
+        private var imageScope: String? = null
+
         private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
         private const val LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 
@@ -839,6 +883,7 @@ class SessionHttpTest(
             val id = idToken(fault, sid)
             val access =
                 token(accessAudience) {
+                    imageScope?.let { claim("scope", it) }
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
@@ -877,6 +922,9 @@ class SessionHttpTest(
             val audience = if (refreshFault == RefreshFault.WRONG_AUDIENCE) listOf("another-service") else accessAudience
             val access =
                 token(audience) {
+                    if (refreshFault == RefreshFault.WRONG_SUBJECT) subject("01a22161-fe80-7000-8000-00000000a002")
+                    jwtID(UUID.randomUUID().toString())
+                    imageScope?.let { claim("scope", it) }
                     claim("client_id", "web-bff")
                     claim("roles", listOf("USER"))
                     claim("amr", listOf("pwd", "mfa"))
