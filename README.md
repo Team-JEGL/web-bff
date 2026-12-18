@@ -77,8 +77,12 @@ ai-team `contracts/common-platform/e1-v0.1.0`의 두 서비스 OpenAPI 경로와
 | social-service | `GET /api/v1/me/following`(`state`, `cursor`, `limit`), `GET /api/v1/me/followers`, `GET /api/v1/me/follow-requests`, `GET /api/v1/me/blocks`(`cursor`, `limit`), `GET /api/v1/me/relationships/{userId}` | `social.relationship:read` |
 | social-service | `PUT`·`DELETE /api/v1/me/following/{userId}`, `DELETE /api/v1/me/followers/{userId}`, `POST /api/v1/me/follow-requests/{userId}/approval`, `DELETE /api/v1/me/follow-requests/{userId}`, `PUT`·`DELETE /api/v1/me/blocks/{userId}` | `social.relationship:write` |
 | content-service | `GET /api/v1/contents`(`query`, `categoryKey`, `tag`, `parentId`, `mine`, `page`, `size`, `sort`), `GET /api/v1/tags`(필수 `prefix`, 선택 `limit`) | `content.catalog:read` |
+| content-service | `GET /api/v1/contents/{contentId}/children`(`page`, `size`) | `content.catalog:read` |
 | content-service | `GET /api/v1/contents/{contentId}`, `GET /api/v1/categories`(`parentKey`, `page`, `size`) | `content.catalog:read` |
 | content-service | `POST /api/v1/contents`(`application/json`, `Idempotency-Key`), `PATCH /api/v1/contents/{contentId}`(`application/merge-patch+json`, `If-Match`) | `content.catalog:write` |
+
+하위 콘텐츠 조회는 [content-service PR #10](https://github.com/Team-JEGL/content-service/pull/10)의 선행 병합이 필요하다.
+content-service는 조회 가능한 직계 하위 콘텐츠만 페이지로 반환하며, 부모가 없거나 조회 권한이 없으면 동일하게 404 `CONTENT_NOT_FOUND`를 반환한다.
 
 이 scope 4개를 `BFF_SCOPES`와 auth-service 배포 설정의 `web-bff` `user-scopes`에 함께 등록한다.
 auth-service는 이 scope에 audience `social-service`·`content-service`를 매핑한다.

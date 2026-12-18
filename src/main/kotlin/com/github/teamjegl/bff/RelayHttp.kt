@@ -34,6 +34,7 @@ class RelayHttp(
         BLOCK_USER,
         CONTENTS,
         CONTENT_ID,
+        CONTENT_CHILDREN,
         CATEGORIES,
         TAGS,
     )

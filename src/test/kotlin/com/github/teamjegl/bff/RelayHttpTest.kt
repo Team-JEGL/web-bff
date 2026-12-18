@@ -263,6 +263,71 @@ class RelayHttpTest(
             assertThat(output.all).doesNotContain("private-search", received.first().token)
         }
 
+        @Test
+        fun `children forward only page and size and return the visible page`() {
+            val path = "/api/v1/contents/$CONTENT/children"
+            val page =
+                """
+                {"items":[{"contentId":"$OTHER","parentId":"$CONTENT","categoryKey":"movie","title":"Episode",
+                "originalTitle":null,"description":null,"tags":[],"externalIds":[],"releaseDate":null,"attributes":{},
+                "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":"$SUBJECT","version":1,
+                "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}],
+                "page":{"number":1,"size":1,"totalElements":2,"totalPages":2}}
+                """.trimIndent()
+            stub = Stub(200, "application/json", page)
+            mvc
+                .perform(
+                    login()
+                        .request(HttpMethod.GET, path)
+                        .param("page", "1")
+                        .param("size", "1")
+                        .param("parentId", OTHER)
+                        .param("mine", "true")
+                        .param("sort", "title,asc")
+                        .param("query", "ignored")
+                        .param("limit", "10"),
+                ).andExpect(status().isOk)
+                .andExpect(content().json(page))
+            val sent = received.single()
+            assertThat(sent.service).isEqualTo("content")
+            assertThat(sent.method).isEqualTo("GET")
+            assertThat(sent.path).isEqualTo(path)
+            assertThat(sent.query?.split('&')).containsExactlyInAnyOrder("page=1", "size=1")
+            assertThat(sent.audience).contains("content-service")
+        }
+
+        @Test
+        fun `children preserve hidden parent and invalid page problems`() {
+            val session = login()
+            val path = "/api/v1/contents/$CONTENT/children"
+            for ((status, code) in listOf(404 to "CONTENT_NOT_FOUND", 400 to "VALIDATION_FAILED")) {
+                val type = code.lowercase().replace('_', '-')
+                stub =
+                    Stub(
+                        status,
+                        "application/problem+json",
+                        """
+                        {"type":"urn:team-jegl:problem:$type","title":"Error","status":$status,"code":"$code",
+                        "traceId":"0123456789abcdef0123456789abcdef","instance":"/internal","debug":"hidden parent"}
+                        """.trimIndent(),
+                    )
+                val call = session.request(HttpMethod.GET, path)
+                if (status == 400) call.param("size", "101")
+                mvc.perform(call).expectProblem(status, code, path).andExpect(jsonPath("$.debug").doesNotExist())
+            }
+            assertThat(received.map { it.query }).containsExactly(null, "size=101")
+        }
+
+        @Test
+        fun `children require a session and mask server failures`() {
+            val path = "/api/v1/contents/$CONTENT/children"
+            mvc.perform(get(path)).expectProblem(401, "BFF_SESSION_REQUIRED", path)
+            assertThat(received).isEmpty()
+            stub = Stub(500, "text/plain", "hidden parent")
+            mvc.perform(login().request(HttpMethod.GET, path)).expectProblem(503, "DEPENDENCY_UNAVAILABLE", path)
+            assertThat(received.single().path).isEqualTo(path)
+        }
+
         private fun assertContentSearch(search: Received) {
             assertThat(search.service).isEqualTo("content")
             assertThat(search.path).isEqualTo("/api/v1/contents")
@@ -290,6 +355,7 @@ class RelayHttpTest(
                 Triple(ALL_SCOPES.replace("social.relationship:write", ""), HttpMethod.PUT, "/api/v1/me/blocks/$OTHER"),
                 Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents"),
                 Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/tags"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents/$CONTENT/children"),
                 Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents/$CONTENT"),
                 Triple(ALL_SCOPES.replace("content.catalog:write", ""), HttpMethod.PATCH, "/api/v1/contents/$CONTENT"),
             )
