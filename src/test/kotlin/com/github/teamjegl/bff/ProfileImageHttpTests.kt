@@ -40,6 +40,7 @@ interface ProfileImageHttpTests {
         status: Int,
         reason: String,
     ) {
+        responseHeaders.set("X-Reason", reason)
         responseHeaders.set("Content-Type", "application/problem+json")
         sendResponseHeaders(status, 0)
         responseBody.use { it.write(reason.toByteArray()) }
@@ -56,9 +57,7 @@ interface ProfileImageHttpTests {
             if (tokens.size == 1) {
                 exchange.error(401, "private")
             } else {
-                exchange.responseHeaders.set("Content-Type", "image/png")
-                exchange.sendResponseHeaders(200, 0)
-                exchange.responseBody.use { it.write(bytes) }
+                exchange.png(bytes)
             }
         }) {
             val session = imageLogin()
@@ -123,25 +122,45 @@ interface ProfileImageHttpTests {
         }
     }
 
+    private fun HttpExchange.png(bytes: ByteArray) {
+        responseHeaders.set("Content-Type", "image/png")
+        sendResponseHeaders(200, 0)
+        responseBody.use { it.write(bytes) }
+    }
+
     @Test
-    fun `image GET hides the difference between private and missing images`() {
+    fun `image GET rechecks the same URL after unfollow and hides private and missing images alike`() {
         val calls = AtomicInteger()
+        val bytes = byteArrayOf(1, 0, -1)
         withImageServer({ exchange ->
-            val reason = if (calls.incrementAndGet() == 1) "private" else "missing"
-            exchange.responseHeaders.set("X-Reason", reason)
-            exchange.error(404, reason)
+            check(exchange.requestURI.toString() == IMAGE_PATH)
+            when (calls.incrementAndGet()) {
+                1 -> exchange.png(bytes)
+                2 -> exchange.error(404, "private")
+                else -> exchange.error(404, "missing")
+            }
         }) {
             val session = imageLogin()
-            repeat(2) {
+            mvc
+                .perform(get(IMAGE_PATH).cookie(session))
+                .andExpect(status().isOk)
+                .andExpect(content().bytes(bytes))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+            assertThat(calls.get()).isOne()
+
+            // The next lookup models losing follower access, then the image being absent.
+            repeat(2) { index ->
                 mvc
                     .perform(get(IMAGE_PATH).cookie(session))
                     .andExpect(status().isNotFound)
                     .andExpect(content().bytes(byteArrayOf()))
+                    .andExpect(header().doesNotExist("Content-Type"))
                     .andExpect(header().doesNotExist("X-Reason"))
                     .andExpect(header().string("Cache-Control", "no-store"))
                     .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                assertThat(calls.get()).isEqualTo(index + 2)
             }
-            assertThat(calls.get()).isEqualTo(2)
         }
     }
 }
