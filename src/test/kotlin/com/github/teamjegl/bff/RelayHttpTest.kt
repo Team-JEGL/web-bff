@@ -281,7 +281,7 @@ class RelayHttpTest(
                     """
                     {"contentId":"$id","parentId":"$CONTENT","categoryKey":"movie","title":"Episode $index",
                     "originalTitle":null,"description":"$description","tags":[],"externalIds":[],"releaseDate":null,"attributes":{},
-                    "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":"$SUBJECT","version":1,
+                    "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":{"type":"USER","id":"$SUBJECT"},"version":1,
                     "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
                     """.trimIndent()
                 }
@@ -301,7 +301,7 @@ class RelayHttpTest(
                 """
                 {"items":[{"contentId":"$OTHER","parentId":"$CONTENT","categoryKey":"movie","title":"Episode",
                 "originalTitle":null,"description":null,"tags":[],"externalIds":[],"releaseDate":null,"attributes":{},
-                "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":"$SUBJECT","version":1,
+                "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":{"type":"USER","id":"$SUBJECT"},"version":1,
                 "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}],
                 "page":{"number":1,"size":1,"totalElements":2,"totalPages":2}}
                 """.trimIndent()
