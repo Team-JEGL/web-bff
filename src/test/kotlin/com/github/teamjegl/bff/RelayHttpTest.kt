@@ -264,6 +264,37 @@ class RelayHttpTest(
         }
 
         @Test
+        fun `search relays a content page larger than 256 KiB`() {
+            assertLargeContentPage("/api/v1/contents")
+        }
+
+        @Test
+        fun `children relay a content page larger than 256 KiB`() {
+            assertLargeContentPage("/api/v1/contents/$CONTENT/children")
+        }
+
+        private fun assertLargeContentPage(path: String) {
+            val description = "가".repeat(5000)
+            val items =
+                (1..100).joinToString(",") { index ->
+                    val id = "01a22161-fe80-7000-8000-${index.toString().padStart(12, '0')}"
+                    """
+                    {"contentId":"$id","parentId":"$CONTENT","categoryKey":"movie","title":"Episode $index",
+                    "originalTitle":null,"description":"$description","tags":[],"externalIds":[],"releaseDate":null,"attributes":{},
+                    "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":"$SUBJECT","version":1,
+                    "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
+                    """.trimIndent()
+                }
+            val page = """{"items":[$items],"page":{"number":0,"size":100,"totalElements":100,"totalPages":1}}"""
+            assertThat(page.toByteArray().size).isGreaterThan(256 * 1024)
+            stub = Stub(200, "application/json", page)
+            mvc
+                .perform(login().request(HttpMethod.GET, path).param("size", "100"))
+                .andExpect(status().isOk)
+                .andExpect(content().json(page, org.springframework.test.json.JsonCompareMode.STRICT))
+        }
+
+        @Test
         fun `children forward only page and size and return the visible page`() {
             val path = "/api/v1/contents/$CONTENT/children"
             val page =
