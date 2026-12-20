@@ -6,15 +6,19 @@ import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
+import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.springframework.http.HttpStatus
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.registration.ClientRegistration
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.OAuth2AccessToken
 import tools.jackson.databind.json.JsonMapper
+import java.net.InetSocketAddress
 import java.net.URI
 import java.nio.file.Path
 import java.time.Duration
@@ -60,6 +64,50 @@ class RelayDownstreamTest {
             opaque(),
         )) {
             assertThatThrownBy { relay.exchange(call, token) }.isInstanceOf(DelegationMissing::class.java)
+        }
+    }
+
+    @ParameterizedTest(name = "searchContents: {0} bytes, chunked={1}")
+    @CsvSource(
+        "20017855, false",
+        "20017856, false",
+        "20017857, false",
+        "20017855, true",
+        "20017856, true",
+        "20017857, true",
+    )
+    fun `content search enforces the response byte limit`(
+        size: Int,
+        chunked: Boolean,
+    ) {
+        val route = RELAY_ROUTES.first { it.operationId == "searchContents" }
+        val call = RelayCall(route, emptyMap(), emptyMap(), emptyMap(), null, CONTENTS)
+        val page = """{"items":[]}"""
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext(CONTENTS) { exchange ->
+            exchange.responseHeaders.set("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, if (chunked) 0L else size.toLong())
+            exchange.responseBody.use { output ->
+                output.write(page.toByteArray())
+                val padding = ByteArray(8192) { 32 }
+                for (offset in page.length until size step padding.size) {
+                    output.write(padding, 0, minOf(padding.size, size - offset))
+                }
+            }
+        }
+        server.start()
+        try {
+            val relay = downstream(content = "http://127.0.0.1:${server.address.port}")
+            val result = relay.exchange(call, client("content-service", CATALOG_READ))
+            if (size <= 20_017_856) {
+                assertThat(result.statusCode).isEqualTo(HttpStatus.OK)
+                assertThat(result.body).isEqualTo(page.toByteArray())
+            } else {
+                assertThat(result.statusCode).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
+                assertThat(result.body).isNull()
+            }
+        } finally {
+            server.stop(0)
         }
     }
 
