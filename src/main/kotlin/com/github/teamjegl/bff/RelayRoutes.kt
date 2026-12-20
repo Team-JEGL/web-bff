@@ -37,6 +37,18 @@ internal const val CONTENT_ID = "/api/v1/contents/{contentId}"
 internal const val CONTENT_CHILDREN = "$CONTENT_ID/children"
 internal const val TAGS = "/api/v1/tags"
 internal const val CATEGORIES = "/api/v1/categories"
+internal const val CONTENT_LIKE = "$CONTENT_ID/like"
+internal const val CONTENT_REVIEWS = "$CONTENT_ID/reviews"
+internal const val CONTENT_REVIEW = "$CONTENT_REVIEWS/{reviewId}"
+
+internal const val DEFAULT_RESPONSE_BYTES = 256 * 1024
+
+// Jackson UTF-8: up to six bytes per code point (escaped control character), plus fixed fields and page envelope.
+internal const val REVIEW_PAGE_BYTES = 100 * (2000 * 6 + 512) + 256
+
+// Description, title and original title, tags, external IDs and attribute values. README details the overhead.
+private const val CONTENT_TEXT_CHARS = 5000 + 2 * 200 + 20 * 50 + 10 * 128 + 50 * 500
+internal const val CONTENT_PAGE_BYTES = 100 * (CONTENT_TEXT_CHARS * 6 + 4096) + 256
 
 private val CURSOR_PAGE = setOf("cursor", "limit")
 private val NUMBER_PAGE = setOf("page", "size")
@@ -55,6 +67,7 @@ internal data class RelayRoute(
     val query: Set<String> = emptySet(),
     val body: MediaType? = null,
     val requestHeaders: Set<String> = emptySet(),
+    val maxSuccessBytes: Int = DEFAULT_RESPONSE_BYTES,
 ) {
     val matcher: PathPatternRequestMatcher = PathPatternRequestMatcher.withDefaults().matcher(method, path)
 }
@@ -95,6 +108,7 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             CATALOG_READ,
             OK,
             NUMBER_PAGE + setOf("query", "categoryKey", "tag", "parentId", "mine", "sort"),
+            maxSuccessBytes = CONTENT_PAGE_BYTES,
         ),
         RelayRoute("searchTags", HttpMethod.GET, TAGS, RelayService.CONTENT, CATALOG_READ, OK, setOf("prefix", "limit")),
         RelayRoute(
@@ -108,7 +122,16 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             requestHeaders = setOf(IDEMPOTENCY_KEY),
         ),
         RelayRoute("getContent", HttpMethod.GET, CONTENT_ID, RelayService.CONTENT, CATALOG_READ, OK),
-        RelayRoute("listContentChildren", HttpMethod.GET, CONTENT_CHILDREN, RelayService.CONTENT, CATALOG_READ, OK, NUMBER_PAGE),
+        RelayRoute(
+            "listContentChildren",
+            HttpMethod.GET,
+            CONTENT_CHILDREN,
+            RelayService.CONTENT,
+            CATALOG_READ,
+            OK,
+            NUMBER_PAGE,
+            maxSuccessBytes = CONTENT_PAGE_BYTES,
+        ),
         RelayRoute(
             "updateContent",
             HttpMethod.PATCH,
@@ -119,6 +142,18 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             body = MediaType.parseMediaType(MERGE_PATCH),
             requestHeaders = setOf(HttpHeaders.IF_MATCH),
         ),
+        RelayRoute("getContentLike", HttpMethod.GET, CONTENT_LIKE, RelayService.CONTENT, CATALOG_READ, OK),
+        RelayRoute(
+            "listContentUserReviews",
+            HttpMethod.GET,
+            CONTENT_REVIEWS,
+            RelayService.CONTENT,
+            CATALOG_READ,
+            OK,
+            NUMBER_PAGE,
+            maxSuccessBytes = REVIEW_PAGE_BYTES,
+        ),
+        RelayRoute("getContentUserReview", HttpMethod.GET, CONTENT_REVIEW, RelayService.CONTENT, CATALOG_READ, OK),
         RelayRoute(
             "listCategories",
             HttpMethod.GET,
