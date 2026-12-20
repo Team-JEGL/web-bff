@@ -125,6 +125,28 @@ content-service OpenAPI의 `ContentPage`는 최대 100건이다. 한 건의 설�
 다른 중계 성공 및 Problem 본문은 기존 256 KiB 제한을 유지한다. 길이 헤더가 없어도 상한보다
 한 바이트까지만 더 읽고 초과하면 503으로 처리한다.
 
+콘텐츠 검색과 하위 콘텐츠 목록은 BFF 인스턴스마다 동시 처리 한도 4건을 공유한다.
+두 경로를 합쳐 4건을 처리 중이면 추가 요청에 즉시 HTTP 503과 `Retry-After: 1`을 반환한다.
+클라이언트는 1초 후 재시도할 수 있다. `bff.content-page.max-concurrent`는
+환경 변수 `BFF_CONTENT_PAGE_MAX_CONCURRENT`로 재정의한다.
+
+Tomcat 작업 스레드는 Spring Boot 4.2의 기본값인 최대 200개(`SERVER_TOMCAT_THREADS_MAX`),
+최소 대기 10개(`SERVER_TOMCAT_THREADS_MIN_SPARE`)를 유지한다. 모든 경로가 이 풀을 쓰므로
+큰 페이지를 처리하는 두 경로에만 별도 한도를 둔다. 200건이 동시에 상한까지 읽으면
+본문만 약 3.73 GiB지만 4건은 `4 × 20,017,856 = 80,071,424`바이트(약 76.4 MiB)다.
+
+힙 초기값 512 MiB, 최대값 1 GiB를 시작점으로 권장한다. 최대 힙의 약 7.5%를 네 본문이
+차지하며 나머지는 `readNBytes` 임시 버퍼, Jackson JSON 트리, 응답 직렬화와 다른 요청에 쓴다.
+이는 원문 기준 추정치다. 동시 처리 한도를 높이기 전에 부하 테스트로 힙 사용량과 GC를 확인하고
+컨테이너 메모리에는 스레드 스택과 메타스페이스 등 힙 외 메모리도 포함한다.
+
+`application.yml`의 힙 주석은 참고용이다. 실제 힙 크기는 JVM 시작 시 지정한다.
+예를 들어 `./gradlew bootJar`로 빌드한 뒤 다음과 같이 실행한다.
+
+```bash
+java -Xms512m -Xmx1g -jar build/libs/web-bff-0.1.0-SNAPSHOT.jar
+```
+
 모의 서버 검증은 세션별 위임과 응답 보존을 다룬다. 실제 팔로우·차단 판정, DB 집계, 콘텐츠와 후기의
 소속 검사, 페이지 값 검증은 content-service의 책임이며 이 테스트에서 실행하지 않는다.
 

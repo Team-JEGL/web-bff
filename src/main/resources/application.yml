@@ -5,6 +5,14 @@ spring:
     redis:
       timeout: 3s
 server:
+  tomcat:
+    threads:
+      max: ${SERVER_TOMCAT_THREADS_MAX:200}
+      min-spare: ${SERVER_TOMCAT_THREADS_MIN_SPARE:10}
   servlet:
     session:
       tracking-modes: cookie
+bff:
+  content-page:
+    max-concurrent: ${BFF_CONTENT_PAGE_MAX_CONCURRENT:4}
+# Heap sizing example only. Set -Xms512m -Xmx1g when starting the JVM.
