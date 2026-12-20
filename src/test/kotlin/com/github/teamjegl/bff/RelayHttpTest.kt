@@ -17,6 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.hamcrest.Matchers.matchesPattern
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
 import org.springframework.beans.factory.annotation.Autowired
@@ -390,12 +391,189 @@ class RelayHttpTest(
         }
     }
 
+    @Nested
+    @ExtendWith(OutputCaptureExtension::class)
+    inner class CatalogReads {
+        @Test
+        fun `catalog searches encode values preserve repeated keys and filter unrelated inputs`(output: CapturedOutput) {
+            val session = login()
+            stub = Stub(200, "application/json", """{"items":[],"page":{"number":0,"size":5,"totalElements":0,"totalPages":0}}""")
+            mvc
+                .perform(
+                    session
+                        .request(HttpMethod.GET, "/api/v1/contents")
+                        .param("query", "비밀 +&%/{x}")
+                        .param("categoryKey", "movie")
+                        .param("tag", "first", "second")
+                        .param("parentId", CONTENT)
+                        .param("mine", "true")
+                        .param("page", "0")
+                        .param("size", "5")
+                        .param("sort", "title,asc")
+                        .param("limit", "7")
+                        .param("reviewStatus", "PENDING")
+                        .header("If-Match", "ignored"),
+                ).andExpect(status().isOk)
+                .andExpect(jsonPath("$.page.size").value(5))
+            val search = received.single()
+            assertContentSearch(search)
+
+            stub = Stub(200, "application/json", """{"items":[{"tag":"music","usageCount":2}]}""")
+            mvc
+                .perform(
+                    session
+                        .request(HttpMethod.GET, "/api/v1/tags")
+                        .param("prefix", "mu+")
+                        .param("limit", "10")
+                        .param("page", "1")
+                        .param("query", "ignored"),
+                ).andExpect(status().isOk)
+                .andExpect(jsonPath("$.items[0].usageCount").value(2))
+            val tags = received.last()
+            assertThat(tags.service).isEqualTo("content")
+            assertThat(tags.path).isEqualTo("/api/v1/tags")
+            assertThat(tags.query?.split('&')).containsExactlyInAnyOrder("prefix=mu%2B", "limit=10")
+            assertThat(output.all).doesNotContain(search.token, tags.token, "비밀", "%EB%B9%84", "mu%2B")
+        }
+
+        @Test
+        fun `catalog reads require a session and mask downstream failures`(output: CapturedOutput) {
+            val session = login()
+            stub = Stub(500, "text/plain", "private-search")
+            for ((path, key) in listOf("/api/v1/contents" to "query", "/api/v1/tags" to "prefix")) {
+                mvc.perform(get(path)).expectProblem(401, "BFF_SESSION_REQUIRED", path)
+                mvc
+                    .perform(session.request(HttpMethod.GET, path).param(key, "private-search"))
+                    .expectProblem(503, "DEPENDENCY_UNAVAILABLE", path)
+            }
+            assertThat(received).hasSize(2)
+            assertThat(output.all).doesNotContain("private-search", received.first().token)
+        }
+
+        @Test
+        fun `search relays a content page larger than 256 KiB`() {
+            assertLargeContentPage("/api/v1/contents")
+        }
+
+        @Test
+        fun `children relay a content page larger than 256 KiB`() {
+            assertLargeContentPage("/api/v1/contents/$CONTENT/children")
+        }
+
+        private fun assertLargeContentPage(path: String) {
+            val description = "가".repeat(5000)
+            val items =
+                (1..100).joinToString(",") { index ->
+                    val id = "01a22161-fe80-7000-8000-${index.toString().padStart(12, '0')}"
+                    """
+                    {"contentId":"$id","parentId":"$CONTENT","categoryKey":"movie","title":"Episode $index",
+                    "originalTitle":null,"description":"$description","tags":[],"externalIds":[],"releaseDate":null,"attributes":{},
+                    "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":{"type":"USER","id":"$SUBJECT"},"version":1,
+                    "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
+                    """.trimIndent()
+                }
+            val page = """{"items":[$items],"page":{"number":0,"size":100,"totalElements":100,"totalPages":1}}"""
+            assertThat(page.toByteArray().size).isGreaterThan(256 * 1024)
+            stub = Stub(200, "application/json", page)
+            mvc
+                .perform(login().request(HttpMethod.GET, path).param("size", "100"))
+                .andExpect(status().isOk)
+                .andExpect(content().json(page, org.springframework.test.json.JsonCompareMode.STRICT))
+        }
+
+        @Test
+        fun `children forward only page and size and return the visible page`() {
+            val path = "/api/v1/contents/$CONTENT/children"
+            val page =
+                """
+                {"items":[{"contentId":"$OTHER","parentId":"$CONTENT","categoryKey":"movie","title":"Episode",
+                "originalTitle":null,"description":null,"tags":[],"externalIds":[],"releaseDate":null,"attributes":{},
+                "visibility":"PUBLIC","reviewStatus":"APPROVED","registeredBy":{"type":"USER","id":"$SUBJECT"},"version":1,
+                "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}],
+                "page":{"number":1,"size":1,"totalElements":2,"totalPages":2}}
+                """.trimIndent()
+            stub = Stub(200, "application/json", page)
+            mvc
+                .perform(
+                    login()
+                        .request(HttpMethod.GET, path)
+                        .param("page", "1")
+                        .param("size", "1")
+                        .param("parentId", OTHER)
+                        .param("mine", "true")
+                        .param("sort", "title,asc")
+                        .param("query", "ignored")
+                        .param("limit", "10"),
+                ).andExpect(status().isOk)
+                .andExpect(content().json(page))
+            val sent = received.single()
+            assertThat(sent.service).isEqualTo("content")
+            assertThat(sent.method).isEqualTo("GET")
+            assertThat(sent.path).isEqualTo(path)
+            assertThat(sent.query?.split('&')).containsExactlyInAnyOrder("page=1", "size=1")
+            assertThat(sent.audience).contains("content-service")
+        }
+
+        @Test
+        fun `children preserve hidden parent and invalid page problems`() {
+            val session = login()
+            val path = "/api/v1/contents/$CONTENT/children"
+            for ((status, code) in listOf(404 to "CONTENT_NOT_FOUND", 400 to "VALIDATION_FAILED")) {
+                val type = code.lowercase().replace('_', '-')
+                stub =
+                    Stub(
+                        status,
+                        "application/problem+json",
+                        """
+                        {"type":"urn:team-jegl:problem:$type","title":"Error","status":$status,"code":"$code",
+                        "traceId":"0123456789abcdef0123456789abcdef","instance":"/internal","debug":"hidden parent"}
+                        """.trimIndent(),
+                    )
+                val call = session.request(HttpMethod.GET, path)
+                if (status == 400) call.param("size", "101")
+                mvc.perform(call).expectProblem(status, code, path).andExpect(jsonPath("$.debug").doesNotExist())
+            }
+            assertThat(received.map { it.query }).containsExactly(null, "size=101")
+        }
+
+        @Test
+        fun `children require a session and mask server failures`() {
+            val path = "/api/v1/contents/$CONTENT/children"
+            mvc.perform(get(path)).expectProblem(401, "BFF_SESSION_REQUIRED", path)
+            assertThat(received).isEmpty()
+            stub = Stub(500, "text/plain", "hidden parent")
+            mvc.perform(login().request(HttpMethod.GET, path)).expectProblem(503, "DEPENDENCY_UNAVAILABLE", path)
+            assertThat(received.single().path).isEqualTo(path)
+        }
+
+        private fun assertContentSearch(search: Received) {
+            assertThat(search.service).isEqualTo("content")
+            assertThat(search.path).isEqualTo("/api/v1/contents")
+            assertThat(search.ifMatch).isNull()
+            assertThat(search.query?.split('&')).containsExactlyInAnyOrder(
+                "query=%EB%B9%84%EB%B0%80%20%2B%26%25%2F%7Bx%7D",
+                "categoryKey=movie",
+                "tag=first",
+                "tag=second",
+                "parentId=$CONTENT",
+                "mine=true",
+                "page=0",
+                "size=5",
+                "sort=title%2Casc",
+            )
+            assertThat(search.query).contains("tag=first&tag=second")
+        }
+    }
+
     @Test
     fun `a session token without the route audience or scope is never sent downstream`() {
         val cases =
             listOf(
                 Triple(ALL_SCOPES.replace("social.relationship:read", ""), HttpMethod.GET, "/api/v1/me/following"),
                 Triple(ALL_SCOPES.replace("social.relationship:write", ""), HttpMethod.PUT, "/api/v1/me/blocks/$OTHER"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/tags"),
+                Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents/$CONTENT/children"),
                 Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents/$CONTENT"),
                 Triple(ALL_SCOPES.replace("content.catalog:write", ""), HttpMethod.PATCH, "/api/v1/contents/$CONTENT"),
             )
@@ -445,6 +623,7 @@ class RelayHttpTest(
         val session = login()
         val hidden =
             listOf(
+                HttpMethod.POST to "/api/v1/tags",
                 HttpMethod.POST to "/api/v1/categories",
                 HttpMethod.PATCH to "/api/v1/categories/movie",
                 HttpMethod.GET to "/api/v1/content-reviews",

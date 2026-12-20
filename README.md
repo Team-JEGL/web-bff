@@ -76,8 +76,13 @@ ai-team `contracts/common-platform/e1-v0.1.0`의 두 서비스 OpenAPI 경로와
 | --- | --- | --- |
 | social-service | `GET /api/v1/me/following`(`state`, `cursor`, `limit`), `GET /api/v1/me/followers`, `GET /api/v1/me/follow-requests`, `GET /api/v1/me/blocks`(`cursor`, `limit`), `GET /api/v1/me/relationships/{userId}` | `social.relationship:read` |
 | social-service | `PUT`·`DELETE /api/v1/me/following/{userId}`, `DELETE /api/v1/me/followers/{userId}`, `POST /api/v1/me/follow-requests/{userId}/approval`, `DELETE /api/v1/me/follow-requests/{userId}`, `PUT`·`DELETE /api/v1/me/blocks/{userId}` | `social.relationship:write` |
+| content-service | `GET /api/v1/contents`(`query`, `categoryKey`, `tag`, `parentId`, `mine`, `page`, `size`, `sort`), `GET /api/v1/tags`(필수 `prefix`, 선택 `limit`) | `content.catalog:read` |
+| content-service | `GET /api/v1/contents/{contentId}/children`(`page`, `size`) | `content.catalog:read` |
 | content-service | `GET /api/v1/contents/{contentId}`, `GET /api/v1/categories`(`parentKey`, `page`, `size`) | `content.catalog:read` |
 | content-service | `POST /api/v1/contents`(`application/json`, `Idempotency-Key`), `PATCH /api/v1/contents/{contentId}`(`application/merge-patch+json`, `If-Match`) | `content.catalog:write` |
+
+하위 콘텐츠 조회는 [content-service PR #10](https://github.com/Team-JEGL/content-service/pull/10)의 선행 병합이 필요하다.
+content-service는 조회 가능한 직계 하위 콘텐츠만 페이지로 반환하며, 부모가 없거나 조회 권한이 없으면 동일하게 404 `CONTENT_NOT_FOUND`를 반환한다.
 
 이 scope 4개를 `BFF_SCOPES`와 auth-service 배포 설정의 `web-bff` `user-scopes`에 함께 등록한다.
 auth-service는 이 scope에 audience `social-service`·`content-service`를 매핑한다.
@@ -104,10 +109,19 @@ base URL을 지정하지 않은 서비스의 경로도 503을 반환한다. 토�
 400 `VALIDATION_FAILED`를 반환한다. content-service에 직접 요청하면 잘못된 ID도 404로 처리한다.
 형식이 유효해도 없거나 숨겨진 후기, 다른 콘텐츠에 속한 후기는 하위 404 `CONTENT_REVIEW_NOT_FOUND`를 유지한다.
 
-후기 목록의 200 응답만 최대 1,251,456바이트까지 읽는다. Jackson 3.1.8의 기본 UTF-8 출력에서
+후기 목록의 200 응답은 최대 1,251,456바이트까지 읽는다. Jackson 3.1.8의 기본 UTF-8 출력에서
 한 코드 포인트는 최대 4바이트이고 제어 문자의 JSON 이스케이프는 최대 6바이트다.
 후기마다 본문 외에 UUID 3개, 작성자 유형, 공개 범위, 버전, 시각 2개, 키와 구분자에 512바이트를 잡고
 페이지 외곽과 숫자 4개에 256바이트를 더했다. 계산식은 `100 × (2,000 × 6 + 512) + 256`이다.
+
+콘텐츠 검색과 하위 콘텐츠 목록 GET의 200 응답은 최대 20,017,856바이트까지 읽는다.
+content-service OpenAPI의 `ContentPage`는 최대 100건이다. 한 건의 설명, 제목과 원제, 태그,
+외부 ID의 `id`, 속성 문자열은 합계 최대 `5,000 + 2 × 200 + 20 × 50 + 10 × 128 + 50 × 500 = 32,680`자다.
+속성 숫자는 계약에 자릿수 제한이 없어 값마다 문자열과 같은 3,000바이트 이내로 가정한다.
+건당 ASCII 속성 키(50 × 40), 제공자 키(10 × 40), 카테고리 키(40), UUID, 등록자, 상태, 버전,
+날짜·시각과 JSON 키·구분자에 4,096바이트를 잡았다. 페이지 외곽을 포함한 계산식은
+`100 × (32,680 × 6 + 4,096) + 256`이다.
+
 다른 중계 성공 및 Problem 본문은 기존 256 KiB 제한을 유지한다. 길이 헤더가 없어도 상한보다
 한 바이트까지만 더 읽고 초과하면 503으로 처리한다.
 
