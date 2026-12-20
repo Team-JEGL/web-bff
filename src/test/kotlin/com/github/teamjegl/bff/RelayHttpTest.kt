@@ -70,7 +70,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Session-cookie routes to social-service and content-service. The issuer, social-service and content-service are
  * local stubs; each stub records the requests it received so a test can prove what was (or was not) sent downstream.
  */
-@SpringBootTest
+@SpringBootTest(properties = ["bff.content-page.max-concurrent=1"])
 @AutoConfigureMockMvc
 @Testcontainers
 class RelayHttpTest(
@@ -448,6 +448,36 @@ class RelayHttpTest(
             }
             assertThat(received).hasSize(2)
             assertThat(output.all).doesNotContain("private-search", received.first().token)
+        }
+
+        @Test
+        fun `search and children share capacity while tags bypass the limit`() {
+            val first = login()
+            val second = login()
+            val children = "/api/v1/contents/$CONTENT/children"
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            onDownstream = {
+                onDownstream = null
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+            Executors.newSingleThreadExecutor().use { executor ->
+                val search = executor.submit { mvc.perform(first.request(HttpMethod.GET, CONTENTS)).andExpect(status().isOk) }
+                try {
+                    assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue()
+                    mvc
+                        .perform(second.request(HttpMethod.GET, children))
+                        .expectProblem(503, "DEPENDENCY_UNAVAILABLE", children)
+                        .andExpect(header().string("Retry-After", "1"))
+                    assertThat(received).hasSize(1)
+                    mvc.perform(second.request(HttpMethod.GET, TAGS)).andExpect(status().isOk)
+                } finally {
+                    release.countDown()
+                }
+                search.get(5, TimeUnit.SECONDS)
+            }
+            mvc.perform(second.request(HttpMethod.GET, children)).andExpect(status().isOk)
         }
 
         @Test
