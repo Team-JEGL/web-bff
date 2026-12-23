@@ -15,4 +15,6 @@ server:
 bff:
   content-page:
     max-concurrent: ${BFF_CONTENT_PAGE_MAX_CONCURRENT:4}
+  profile-image:
+    max-concurrent: ${BFF_PROFILE_IMAGE_MAX_CONCURRENT:8}
 # Heap sizing example only. Set -Xms512m -Xmx1g when starting the JVM.

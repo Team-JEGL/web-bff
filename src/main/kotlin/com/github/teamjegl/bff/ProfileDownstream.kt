@@ -49,16 +49,18 @@ class ProfileDownstream(
         if (claims.subject != requester || "user-service" !in claims.audience.orEmpty() || "user.profile:read" !in scopes) {
             throw DelegationMissing()
         }
+        val path = PROFILE_IMAGE_PATH.replace("{userId}", userId)
+        val secrets = listOfNotNull(access, authorized.refreshToken?.tokenValue)
         val request =
             client
                 .get()
-                .uri(profile.resolve(PROFILE_IMAGE_PATH.replace("{userId}", userId)))
+                .uri(profile.resolve(path))
                 .headers {
                     it.accept = imageTypes + MediaType.APPLICATION_PROBLEM_JSON
                     it.setBearerAuth(access)
                 }
         return try {
-            requireNotNull(request.exchange { _, response -> profileImageResponse(response) })
+            requireNotNull(request.exchange { _, response -> profileImageResponse(response, path, mapper, secrets) })
         } catch (_: RestClientException) {
             unavailable()
         }

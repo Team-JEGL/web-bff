@@ -8,12 +8,17 @@ import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.mock.http.client.MockClientHttpResponse
 import org.springframework.web.client.RestClient
+import tools.jackson.databind.json.JsonMapper
+import tools.jackson.databind.node.ObjectNode
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 
+private const val PROBLEM = "application/problem+json"
+
 class ProfileImageResponseTest {
     private val client = RestClient.builder().requestFactory(oidcRequestFactory()).build()
+    private val mapper = JsonMapper.builder().build()
 
     @Test
     fun `allowed types preserve every byte and replace upstream headers`() {
@@ -47,25 +52,69 @@ class ProfileImageResponseTest {
     }
 
     @Test
-    fun `private and absent images have identical responses`() {
-        val hidden = fetch("private".toByteArray(), "application/problem+json", HttpStatus.NOT_FOUND)
-        val absent = fetch("missing".toByteArray(), "text/html", HttpStatus.NOT_FOUND)
-        assertThat(hidden.statusCode).isEqualTo(HttpStatus.NOT_FOUND)
-        assertThat(hidden.body).isNull()
-        assertThat(hidden).isEqualTo(absent)
+    fun `private and absent images have identical sanitized 404 problems`() {
+        val hidden = fetch(problem(404, "PROFILE_IMAGE_NOT_FOUND", "visibility FOLLOWERS denied"), PROBLEM, HttpStatus.NOT_FOUND)
+        val absent = fetch(problem(404, "PROFILE_IMAGE_NOT_FOUND", "no object at s3://bucket/key"), PROBLEM, HttpStatus.NOT_FOUND)
+        for (result in listOf(hidden, absent)) {
+            assertThat(result.statusCode).isEqualTo(HttpStatus.NOT_FOUND)
+            assertThat(result.headers.contentType.toString()).isEqualTo(PROBLEM)
+            val body = mapper.readTree(result.body) as ObjectNode
+            assertThat(body.propertyNames()).containsExactlyInAnyOrder("type", "title", "status", "instance", "code", "traceId")
+            assertThat(body.get("instance").asString()).isEqualTo(IMAGE_PATH)
+        }
+        assertThat(hidden.body).isEqualTo(absent.body)
     }
 
     @Test
-    fun `only expected error statuses survive and no downstream details escape`() {
-        for (status in listOf(HttpStatus.BAD_REQUEST, HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN)) {
-            val result = fetch("secret".toByteArray(), "application/problem+json", status)
+    fun `client error problems are checked and sanitized while 401 stays bare`() {
+        for (status in listOf(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN)) {
+            val result = fetch(problem(status.value(), "AUTH_FORBIDDEN", "kept detail", extra = true), PROBLEM, status)
             assertThat(result.statusCode).isEqualTo(status)
-            assertThat(result.body).isNull()
+            assertThat(result.headers.contentType.toString()).isEqualTo(PROBLEM)
+            val body = mapper.readTree(result.body) as ObjectNode
+            assertThat(body.get("code").asString()).isEqualTo("AUTH_FORBIDDEN")
+            assertThat(body.get("detail").asString()).isEqualTo("kept detail")
+            assertThat(body.get("instance").asString()).isEqualTo(IMAGE_PATH)
+            assertThat(body.has("internal")).isFalse()
         }
-        for (status in listOf(HttpStatus.FOUND, HttpStatus.INTERNAL_SERVER_ERROR, HttpStatus.SERVICE_UNAVAILABLE)) {
-            assertUnavailable(fetch("secret".toByteArray(), status = status))
+        val unauthorized = fetch("secret".toByteArray(), PROBLEM, HttpStatus.UNAUTHORIZED)
+        assertThat(unauthorized.statusCode).isEqualTo(HttpStatus.UNAUTHORIZED)
+        assertThat(unauthorized.body).isNull()
+    }
+
+    @Test
+    fun `invalid problems, token echoes and other statuses become 503 without details`() {
+        for (status in listOf(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN, HttpStatus.NOT_FOUND)) {
+            assertUnavailable(fetch("secret".toByteArray(), PROBLEM, status))
+            assertUnavailable(fetch(problem(status.value(), "AUTH_FORBIDDEN", "x"), "text/html", status))
+            assertUnavailable(fetch(problem(status.value() + 1, "AUTH_FORBIDDEN", "x"), PROBLEM, status))
+            assertUnavailable(fetch(ByteArray(64 * 1024 + 1) { ' '.code.toByte() }, PROBLEM, status))
+        }
+        val echoed = problem(403, "AUTH_FORBIDDEN", "token secret-token leaked")
+        assertUnavailable(fetch(echoed, PROBLEM, HttpStatus.FORBIDDEN, secrets = listOf("secret-token")))
+        for (status in listOf(HttpStatus.FOUND, HttpStatus.CONFLICT, HttpStatus.INTERNAL_SERVER_ERROR, HttpStatus.SERVICE_UNAVAILABLE)) {
+            assertUnavailable(fetch(problem(status.value(), "INTERNAL_ERROR", "x"), PROBLEM, status))
         }
     }
+
+    private fun problem(
+        status: Int,
+        code: String,
+        detail: String,
+        extra: Boolean = false,
+    ): ByteArray =
+        mapper.writeValueAsBytes(
+            buildMap {
+                put("type", "urn:team-jegl:problem:${code.lowercase().replace('_', '-')}")
+                put("title", "Problem")
+                put("status", status)
+                put("instance", "/internal/storage/path")
+                put("code", code)
+                put("traceId", "4bf92f3577b34da6a3ce929d0e0e4736")
+                put("detail", detail)
+                if (extra) put("internal", "secret")
+            },
+        )
 
     @Test
     fun `read failure never exposes a partial body or exception details`() {
@@ -75,7 +124,7 @@ class ProfileImageResponseTest {
             }
         val response = MockClientHttpResponse(broken, HttpStatus.OK)
         response.headers.set(HttpHeaders.CONTENT_TYPE, "image/jpeg")
-        assertUnavailable(profileImageResponse(response))
+        assertUnavailable(profileImageResponse(response, IMAGE_PATH, mapper))
     }
 
     private fun assertUnavailable(result: ResponseEntity<ByteArray>) {
@@ -88,6 +137,7 @@ class ProfileImageResponseTest {
         type: String? = "image/png",
         status: HttpStatus = HttpStatus.OK,
         chunked: Boolean = false,
+        secrets: List<String> = emptyList(),
     ): ResponseEntity<ByteArray> {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
@@ -108,7 +158,7 @@ class ProfileImageResponseTest {
                     request.exchange { _, response ->
                         val expectedLength = if (chunked || bytes.isEmpty()) -1L else bytes.size.toLong()
                         assertThat(response.headers.contentLength).isEqualTo(expectedLength)
-                        profileImageResponse(response)
+                        profileImageResponse(response, IMAGE_PATH, mapper, secrets)
                     },
                 )
             assertThat(result.headers.cacheControl).isEqualTo("no-store")
