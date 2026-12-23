@@ -32,9 +32,14 @@ class RelayHttp(
         RELATIONSHIP_USER,
         BLOCKS,
         BLOCK_USER,
+        CONTENT_LIKE,
+        CONTENT_REVIEWS,
+        CONTENT_REVIEW,
         CONTENTS,
         CONTENT_ID,
+        CONTENT_CHILDREN,
         CATEGORIES,
+        TAGS,
     )
     fun relay(
         @CurrentSecurityContext(expression = "authentication") authentication: OAuth2AuthenticationToken,

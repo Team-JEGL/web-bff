@@ -76,15 +76,20 @@ ai-team `contracts/common-platform/e1-v0.1.0`의 두 서비스 OpenAPI 경로와
 | --- | --- | --- |
 | social-service | `GET /api/v1/me/following`(`state`, `cursor`, `limit`), `GET /api/v1/me/followers`, `GET /api/v1/me/follow-requests`, `GET /api/v1/me/blocks`(`cursor`, `limit`), `GET /api/v1/me/relationships/{userId}` | `social.relationship:read` |
 | social-service | `PUT`·`DELETE /api/v1/me/following/{userId}`, `DELETE /api/v1/me/followers/{userId}`, `POST /api/v1/me/follow-requests/{userId}/approval`, `DELETE /api/v1/me/follow-requests/{userId}`, `PUT`·`DELETE /api/v1/me/blocks/{userId}` | `social.relationship:write` |
+| content-service | `GET /api/v1/contents`(`query`, `categoryKey`, `tag`, `parentId`, `mine`, `page`, `size`, `sort`), `GET /api/v1/tags`(필수 `prefix`, 선택 `limit`) | `content.catalog:read` |
+| content-service | `GET /api/v1/contents/{contentId}/children`(`page`, `size`) | `content.catalog:read` |
 | content-service | `GET /api/v1/contents/{contentId}`, `GET /api/v1/categories`(`parentKey`, `page`, `size`) | `content.catalog:read` |
 | content-service | `POST /api/v1/contents`(`application/json`, `Idempotency-Key`), `PATCH /api/v1/contents/{contentId}`(`application/merge-patch+json`, `If-Match`) | `content.catalog:write` |
+
+하위 콘텐츠 조회는 [content-service PR #10](https://github.com/Team-JEGL/content-service/pull/10)의 선행 병합이 필요하다.
+content-service는 조회 가능한 직계 하위 콘텐츠만 페이지로 반환하며, 부모가 없거나 조회 권한이 없으면 동일하게 404 `CONTENT_NOT_FOUND`를 반환한다.
 
 이 scope 4개를 `BFF_SCOPES`와 auth-service 배포 설정의 `web-bff` `user-scopes`에 함께 등록한다.
 auth-service는 이 scope에 audience `social-service`·`content-service`를 매핑한다.
 BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경로의 scope가 있을 때만 토큰을 보낸다.
 조건이 맞지 않으면 하위 호출 없이 403 `BFF_FORBIDDEN`을 반환한다.
 
-경로 변수(`userId`, `contentId`)는 소문자 UUID v7이어야 하고, 계약에 있는 쿼리 파라미터와 헤더만 전달한다.
+경로 변수(`userId`, `contentId`, `reviewId`)는 소문자 UUID v7이어야 하고, 계약에 있는 쿼리 파라미터와 헤더만 전달한다.
 상태 변경 요청에는 프로필과 같은 Origin·`X-CSRF-Token` 검사를 적용한다. 쿠키나 CSRF 헤더는 하위로 보내지 않는다.
 성공 응답은 JSON 객체만 전달하고 `ETag`와 content-service의 `Location`만 넘긴다.
 하위 4xx는 계약 Problem 스키마로 검사한다. 필드 타입·형식·길이가 맞고 `errors` 항목이 정확히 FieldError(`pointer`, `code`, `detail`)일 때만
@@ -92,6 +97,58 @@ BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경
 5xx, 형식이 맞지 않는 응답, 세션 토큰이 섞인 응답, 연결 실패는 하위 세부 정보 없이 503 `DEPENDENCY_UNAVAILABLE`로 반환한다.
 base URL을 지정하지 않은 서비스의 경로도 503을 반환한다. 토큰 갱신, 401 재시도와 세션 직렬화는 프로필 경로와 같다.
 관리자 경로(카테고리 관리, 검수)와 데스크톱 Bearer 경로는 열지 않는다.
+
+### E4-01 좋아요와 후기 조회
+
+`GET /api/v1/contents/{contentId}` 아래의 `/like`, `/reviews`, `/reviews/{reviewId}`는
+`content.catalog:read`를 사용한다. 목록만 `page`와 `size`를 전달하고 값 검증은 content-service에 맡긴다.
+후기 상세의 `ETag`와 열람자에게 보이는 목록 및 합계를 그대로 전달한다.
+
+브라우저용 web-bff OpenAPI 초안에는 이 세 경로의 별도 UUID 오류 규정이 없다.
+기존 BFF 중계 정책에 따라 경로에 매칭된 요청에서 소문자 UUID v7 형식이 틀리면 하위 호출 전에
+400 `VALIDATION_FAILED`를 반환한다. content-service에 직접 요청하면 잘못된 ID도 404로 처리한다.
+형식이 유효해도 없거나 숨겨진 후기, 다른 콘텐츠에 속한 후기는 하위 404 `CONTENT_REVIEW_NOT_FOUND`를 유지한다.
+
+후기 목록의 200 응답은 최대 1,251,456바이트까지 읽는다. Jackson 3.1.8의 기본 UTF-8 출력에서
+한 코드 포인트는 최대 4바이트이고 제어 문자의 JSON 이스케이프는 최대 6바이트다.
+후기마다 본문 외에 UUID 3개, 작성자 유형, 공개 범위, 버전, 시각 2개, 키와 구분자에 512바이트를 잡고
+페이지 외곽과 숫자 4개에 256바이트를 더했다. 계산식은 `100 × (2,000 × 6 + 512) + 256`이다.
+
+콘텐츠 검색과 하위 콘텐츠 목록 GET의 200 응답은 최대 20,017,856바이트까지 읽는다.
+content-service OpenAPI의 `ContentPage`는 최대 100건이다. 한 건의 설명, 제목과 원제, 태그,
+외부 ID의 `id`, 속성 문자열은 합계 최대 `5,000 + 2 × 200 + 20 × 50 + 10 × 128 + 50 × 500 = 32,680`자다.
+속성 숫자는 계약에 자릿수 제한이 없어 값마다 문자열과 같은 3,000바이트 이내로 가정한다.
+건당 ASCII 속성 키(50 × 40), 제공자 키(10 × 40), 카테고리 키(40), UUID, 등록자, 상태, 버전,
+날짜·시각과 JSON 키·구분자에 4,096바이트를 잡았다. 페이지 외곽을 포함한 계산식은
+`100 × (32,680 × 6 + 4,096) + 256`이다.
+
+다른 중계 성공 및 Problem 본문은 기존 256 KiB 제한을 유지한다. 길이 헤더가 없어도 상한보다
+한 바이트까지만 더 읽고 초과하면 503으로 처리한다.
+
+콘텐츠 검색과 하위 콘텐츠 목록은 BFF 인스턴스마다 동시 처리 한도 4건을 공유한다.
+두 경로를 합쳐 4건을 처리 중이면 추가 요청에 즉시 HTTP 503과 `Retry-After: 1`을 반환한다.
+클라이언트는 1초 후 재시도할 수 있다. `bff.content-page.max-concurrent`는
+환경 변수 `BFF_CONTENT_PAGE_MAX_CONCURRENT`로 재정의한다.
+
+Tomcat 작업 스레드는 Spring Boot 4.2의 기본값인 최대 200개(`SERVER_TOMCAT_THREADS_MAX`),
+최소 대기 10개(`SERVER_TOMCAT_THREADS_MIN_SPARE`)를 유지한다. 모든 경로가 이 풀을 쓰므로
+큰 페이지를 처리하는 두 경로에만 별도 한도를 둔다. 200건이 동시에 상한까지 읽으면
+본문만 약 3.73 GiB지만 4건은 `4 × 20,017,856 = 80,071,424`바이트(약 76.4 MiB)다.
+
+힙 초기값 512 MiB, 최대값 1 GiB를 시작점으로 권장한다. 최대 힙의 약 7.5%를 네 본문이
+차지하며 나머지는 `readNBytes` 임시 버퍼, Jackson JSON 트리, 응답 직렬화와 다른 요청에 쓴다.
+이는 원문 기준 추정치다. 동시 처리 한도를 높이기 전에 부하 테스트로 힙 사용량과 GC를 확인하고
+컨테이너 메모리에는 스레드 스택과 메타스페이스 등 힙 외 메모리도 포함한다.
+
+`application.yml`의 힙 주석은 참고용이다. 실제 힙 크기는 JVM 시작 시 지정한다.
+예를 들어 `./gradlew bootJar`로 빌드한 뒤 다음과 같이 실행한다.
+
+```bash
+java -Xms512m -Xmx1g -jar build/libs/web-bff-0.1.0-SNAPSHOT.jar
+```
+
+모의 서버 검증은 세션별 위임과 응답 보존을 다룬다. 실제 팔로우·차단 판정, DB 집계, 콘텐츠와 후기의
+소속 검사, 페이지 값 검증은 content-service의 책임이며 이 테스트에서 실행하지 않는다.
 
 `./gradlew build`는 Redis Testcontainers와 모의 OIDC 발급자 통합 테스트,
 ktlint, detekt, Kover 커버리지 검사를 실행한다.
