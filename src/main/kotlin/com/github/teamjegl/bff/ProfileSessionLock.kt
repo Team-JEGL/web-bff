@@ -31,6 +31,7 @@ internal val SESSION_TOKEN_REQUEST =
         OrRequestMatcher(
             listOf(
                 matcher(HttpMethod.GET, PROFILE_PATH),
+                matcher(HttpMethod.GET, PROFILE_IMAGE_PATH),
                 matcher(HttpMethod.PATCH, PROFILE_PATH),
                 matcher(HttpMethod.POST, "/api/v1/auth/logout"),
             ) + RELAY_ROUTES.map { it.matcher },

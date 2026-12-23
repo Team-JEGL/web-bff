@@ -67,6 +67,20 @@ Redis에서 같은 세션의 프로필·소셜·콘텐츠 요청과 로그아웃
 세션 잠금은 2분 임대이고, 토큰을 갱신하기 직전과 갱신한 토큰을 세션에 넣기 직전에 소유권을 확인하며 임대를 다시 2분으로 늘린다.
 그 사이 임대가 만료돼 소유권을 잃었으면 갱신하거나 저장하지 않고 503을 반환한다.
 
+### 다른 사용자의 프로필 이미지
+
+`GET /api/v1/profiles/{userId}/image`는 user-service의 같은 경로에 연결하고 `user.profile:read`를 사용한다.
+`userId`가 소문자 UUID v7이 아니면 하위 호출 전에 400 `VALIDATION_FAILED`를 반환한다.
+200 응답은 JPEG·PNG·WebP 원본 바이트를 최대 5 MiB까지 그대로 전달하고
+`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`을 붙인다.
+하위 400·403·404 Problem은 계약 형식을 검사해 계약 필드만 남기고 `instance`를 브라우저 경로로 바꿔 전달한다.
+비공개 이미지와 없는 이미지는 하위에서 같은 404이므로, 404에서는 원인을 담을 수 있는 `detail`과 `errors`도 제거한다.
+형식이 맞지 않는 Problem, 하위 5xx·연결 실패·상한 초과는 503 `DEPENDENCY_UNAVAILABLE`이다.
+
+이미지 GET은 BFF 인스턴스마다 동시 처리 한도 8건을 둔다(`bff.profile-image.max-concurrent`,
+환경 변수 `BFF_PROFILE_IMAGE_MAX_CONCURRENT`). 한도를 넘으면 하위 호출 없이 즉시 503
+`DEPENDENCY_UNAVAILABLE`과 `Retry-After: 1`을 반환한다. 슬롯은 응답을 다 쓸 때까지 유지한다.
+
 ## 소셜 관계와 콘텐츠 카탈로그
 
 쿠키 세션 경로로 social-service와 content-service의 사용자 API를 중계한다. 브라우저 경로는
@@ -134,8 +148,11 @@ Tomcat 작업 스레드는 Spring Boot 4.2의 기본값인 최대 200개(`SERVER
 최소 대기 10개(`SERVER_TOMCAT_THREADS_MIN_SPARE`)를 유지한다. 모든 경로가 이 풀을 쓰므로
 큰 페이지를 처리하는 두 경로에만 별도 한도를 둔다. 200건이 동시에 상한까지 읽으면
 본문만 약 3.73 GiB지만 4건은 `4 × 20,017,856 = 80,071,424`바이트(약 76.4 MiB)다.
+프로필 이미지도 200건이 동시에 5 MiB를 읽으면 약 1,000 MiB이므로 별도 한도 8건을 둔다.
+이미지 본문은 `8 × 5,242,880 = 41,943,040`바이트(40 MiB)이고, 두 한도를 합친 본문은
+`80,071,424 + 41,943,040 = 122,014,464`바이트(약 116.4 MiB)다.
 
-힙 초기값 512 MiB, 최대값 1 GiB를 시작점으로 권장한다. 최대 힙의 약 7.5%를 네 본문이
+힙 초기값 512 MiB, 최대값 1 GiB를 시작점으로 권장한다. 최대 힙의 약 11.4%를 이 본문들이
 차지하며 나머지는 `readNBytes` 임시 버퍼, Jackson JSON 트리, 응답 직렬화와 다른 요청에 쓴다.
 이는 원문 기준 추정치다. 동시 처리 한도를 높이기 전에 부하 테스트로 힙 사용량과 GC를 확인하고
 컨테이너 메모리에는 스레드 스택과 메타스페이스 등 힙 외 메모리도 포함한다.

@@ -10,9 +10,12 @@ import org.springframework.security.core.annotation.CurrentSecurityContext
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PatchMapping
+import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.RestController
 
 internal const val PROFILE_PATH = "/api/v1/me/profile"
+internal const val PROFILE_IMAGE_PATH = "/api/v1/profiles/{userId}/image"
+private val imageUserId = Regex(UUID7_PATTERN)
 internal const val MERGE_PATCH = "application/merge-patch+json"
 
 @RestController
@@ -27,6 +30,25 @@ class ProfileHttp(
         request: HttpServletRequest,
         response: HttpServletResponse,
     ): ResponseEntity<ByteArray>? = proxy(authentication, request, response)
+
+    @GetMapping(PROFILE_IMAGE_PATH)
+    fun image(
+        @PathVariable userId: String,
+        @CurrentSecurityContext(expression = "authentication") authentication: OAuth2AuthenticationToken,
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+    ): ResponseEntity<ByteArray>? {
+        if (!imageUserId.matches(userId)) {
+            problems.write(request, response, HttpStatus.BAD_REQUEST, "VALIDATION_FAILED")
+            return null
+        }
+        return try {
+            relay.relay(authentication, request, response) { downstream.image(userId, authentication.name, it) }
+        } catch (_: DelegationMissing) {
+            problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_FORBIDDEN")
+            null
+        }
+    }
 
     @PatchMapping(PROFILE_PATH, consumes = [MERGE_PATCH])
     fun patch(
