@@ -851,16 +851,27 @@ class RelayHttpTest(
     }
 
     @Test
-    fun `downstream server errors malformed responses and token echoes become a BFF dependency Problem`() {
+    fun `contract 5xx Problems from social and content keep status code and traceId`() {
+        val session = login()
+        val problem =
+            """{"type":"urn:team-jegl:problem:internal-error","title":"Internal","status":500,"code":"INTERNAL_ERROR",""" +
+                """"traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x","host":"db-1"}"""
+        for (path in listOf("/api/v1/me/relationships/$OTHER", "/api/v1/contents/$CONTENT")) {
+            stub = Stub(500, "application/problem+json", problem)
+            mvc
+                .perform(session.request(HttpMethod.GET, path))
+                .expectProblem(500, "INTERNAL_ERROR", path)
+                .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
+                .andExpect(jsonPath("$.host").doesNotExist())
+        }
+    }
+
+    @Test
+    fun `malformed server errors malformed responses and token echoes become a BFF dependency Problem`() {
         val session = login()
         val faults =
             listOf(
-                Stub(
-                    500,
-                    "application/problem+json",
-                    """{"type":"urn:team-jegl:problem:internal-error","title":"Internal","status":500,"code":"INTERNAL_ERROR",""" +
-                        """"traceId":"0123456789abcdef0123456789abcdef","instance":"/x","detail":"SQLException: relation social.follow"}""",
-                ),
+                Stub(500, "application/problem+json", """{"title":"SQLException","status":500}"""),
                 Stub(502, "text/html", "<html>bad gateway nginx</html>"),
                 Stub(200, "text/html", "<html>ok</html>"),
                 Stub(200, "application/json", "[1,2]"),

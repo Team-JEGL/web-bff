@@ -37,10 +37,10 @@ paths:
           description: USER_PROFILE_NOT_FOUND
           $ref: '#/components/responses/Problem'
         '503':
-          description: DEPENDENCY_UNAVAILABLE or a user-service 503 Problem
+          description: DEPENDENCY_UNAVAILABLE when user-service is unreachable, times out or answers with a non-contract error, or a contract user-service 503 Problem forwarded as is
           $ref: '#/components/responses/Problem'
         '5XX':
-          description: Other user-service 5xx Problem (e.g. 500 INTERNAL_ERROR) forwarded with its original status, code and traceId
+          description: Other contract user-service 5xx Problem (e.g. 500 INTERNAL_ERROR) forwarded with its original status, code and traceId; members outside the Problem schema are dropped
           $ref: '#/components/responses/Problem'
 components:
   securitySchemes:
@@ -63,3 +63,15 @@ components:
               instance: { type: string }
               code: { type: string }
               traceId: { type: string }
+              detail: { type: string, maxLength: 2000 }
+              errors:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  required: [pointer, code]
+                  additionalProperties: false
+                  properties:
+                    pointer: { type: string }
+                    code: { type: string }
+                    detail: { type: string, maxLength: 500 }

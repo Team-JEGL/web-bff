@@ -15,7 +15,6 @@ import org.springframework.web.client.RestClientException
 import org.springframework.web.util.UriComponentsBuilder
 import tools.jackson.core.JacksonException
 import tools.jackson.databind.ObjectMapper
-import tools.jackson.databind.node.ObjectNode
 import java.net.URI
 import java.text.ParseException
 
@@ -35,8 +34,8 @@ internal data class RelayCall(
 /**
  * Calls social-service and content-service with the session's delegated user token. The token is sent only when its
  * `aud` names the route's resource server and its `scope` holds the route's scope. Success bodies must be JSON
- * objects; client errors must be contract Problems and are reduced to contract fields; anything else, including
- * server errors and responses that echo a session token, becomes 503 without downstream details.
+ * objects; client and server errors must be contract Problems and are reduced to contract fields; anything else,
+ * including responses that echo a session token, becomes 503 without downstream details.
  */
 @Component
 class RelayDownstream(
@@ -123,7 +122,7 @@ class RelayDownstream(
             status == HttpStatus.UNAUTHORIZED -> ResponseEntity.status(status).build()
             status in call.route.success && status == HttpStatus.NO_CONTENT -> ResponseEntity.noContent().build()
             status in call.route.success -> success(call, response, secrets)
-            status.is4xxClientError -> clientError(call, response, secrets)
+            status.isError -> problem(call, response, secrets)
             else -> unavailable()
         }
     }
@@ -133,7 +132,7 @@ class RelayDownstream(
         response: ClientHttpResponse,
         secrets: List<String>,
     ): ResponseEntity<ByteArray> {
-        val source = parseBody(response, MediaType.APPLICATION_JSON, call.route.maxSuccessBytes) ?: return unavailable()
+        val source = downstreamObject(response, MediaType.APPLICATION_JSON, mapper, call.route.maxSuccessBytes) ?: return unavailable()
         val json = mapper.writeValueAsString(source)
         val etag = response.headers.getFirst(HttpHeaders.ETAG)?.takeIf { ENTITY_TAG.matches(it) }
         val location =
@@ -151,31 +150,16 @@ class RelayDownstream(
             }.body(json.toByteArray())
     }
 
-    private fun clientError(
+    private fun problem(
         call: RelayCall,
         response: ClientHttpResponse,
         secrets: List<String>,
     ): ResponseEntity<ByteArray> {
-        val status = response.statusCode
-        val source = parseBody(response, MediaType.APPLICATION_PROBLEM_JSON) ?: return unavailable()
-        val problem = contractProblem(source, status.value(), call.instance) ?: return unavailable()
-        val json = mapper.writeValueAsString(problem)
-        if (leaks(secrets, json)) return unavailable()
+        val body = downstreamProblem(response, mapper, ProblemRelay(call.instance, secrets, DEFAULT_RESPONSE_BYTES)) ?: return unavailable()
         return ResponseEntity
-            .status(status)
+            .status(response.statusCode)
             .contentType(MediaType.APPLICATION_PROBLEM_JSON)
-            .body(json.toByteArray())
-    }
-
-    private fun parseBody(
-        response: ClientHttpResponse,
-        type: MediaType,
-        limit: Int = DEFAULT_RESPONSE_BYTES,
-    ): ObjectNode? {
-        if (response.headers.contentType?.isCompatibleWith(type) != true) return null
-        if (response.headers.contentLength > limit) return null
-        val bytes = response.body.readNBytes(limit + 1)
-        return if (bytes.size > limit) null else mapper.readTree(bytes) as? ObjectNode
+            .body(body)
     }
 
     private fun leaks(

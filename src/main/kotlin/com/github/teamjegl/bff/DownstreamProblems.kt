@@ -1,6 +1,9 @@
 package com.github.teamjegl.bff
 
+import org.springframework.http.MediaType
+import org.springframework.http.client.ClientHttpResponse
 import tools.jackson.databind.JsonNode
+import tools.jackson.databind.ObjectMapper
 import tools.jackson.databind.node.ArrayNode
 import tools.jackson.databind.node.ObjectNode
 
@@ -18,8 +21,48 @@ private const val MAX_TITLE = 200
 private const val MAX_DETAIL = 2000
 private const val MAX_ERROR_DETAIL = 500
 
+/** How a route relays a Problem: browser path, token text that must not appear, read limit and members kept. */
+internal class ProblemRelay(
+    val instance: String,
+    val secrets: List<String>,
+    val limit: Int,
+    val members: List<String> = PROBLEM_FIELDS,
+)
+
 /**
- * Checks a resource-server client-error body against the contract Problem schema and keeps only contract members,
+ * Reads a downstream 4xx or 5xx body for the browser, or returns null when the caller must answer 503 instead: the
+ * body is not `application/problem+json`, exceeds the limit, fails [contractProblem] or holds a secret.
+ * Malformed JSON and read failures throw, and every caller maps those to 503 as well.
+ */
+internal fun downstreamProblem(
+    response: ClientHttpResponse,
+    mapper: ObjectMapper,
+    relay: ProblemRelay,
+): ByteArray? {
+    val problem =
+        downstreamObject(response, MediaType.APPLICATION_PROBLEM_JSON, mapper, relay.limit)
+            ?.let { contractProblem(it, response.statusCode.value(), relay.instance) }
+            ?.retain(relay.members)
+    return problem
+        ?.let(mapper::writeValueAsString)
+        ?.takeIf { json -> relay.secrets.none(json::contains) }
+        ?.toByteArray()
+}
+
+/** Reads a JSON object of the given media type, or null when the type, size or JSON kind does not match. */
+internal fun downstreamObject(
+    response: ClientHttpResponse,
+    type: MediaType,
+    mapper: ObjectMapper,
+    limit: Int,
+): ObjectNode? {
+    if (response.headers.contentType?.isCompatibleWith(type) != true || response.headers.contentLength > limit) return null
+    val bytes = response.body.readNBytes(limit + 1)
+    return if (bytes.size > limit) null else mapper.readTree(bytes) as? ObjectNode
+}
+
+/**
+ * Checks a resource-server error body against the contract Problem schema and keeps only contract members,
  * with `instance` replaced by the browser path. Extension members, which the schema leaves open, are dropped.
  * Returns null when any contract member has the wrong type or shape, or when an `errors` item is not exactly a
  * FieldError (`additionalProperties: false`); callers then answer 503 without the body.
