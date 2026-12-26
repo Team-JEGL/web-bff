@@ -99,6 +99,7 @@ interface ProfileImageHttpTests {
                     .andExpect(jsonPath("$.status").value(failure))
                     .andExpect(jsonPath("$.code").value("AUTH_FORBIDDEN"))
                     .andExpect(jsonPath("$.traceId").value("4bf92f3577b34da6a3ce929d0e0e4736"))
+                    .andExpect(jsonPath("$.detail").doesNotExist())
                     .andExpect(jsonPath("$.instance").value(IMAGE_PATH))
                     .andExpect(jsonPath("$.internal").doesNotExist())
                     .andExpect(header().doesNotExist("X-Reason"))

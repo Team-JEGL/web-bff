@@ -18,9 +18,6 @@ private const val MAX_PROBLEM_BYTES = 64 * 1024
 internal val imageTypes = listOf(MediaType.IMAGE_JPEG, MediaType.IMAGE_PNG, MediaType.parseMediaType("image/webp"))
 private val clientProblems = setOf(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN, HttpStatus.NOT_FOUND)
 
-// A 404 must look the same for a hidden and a missing image, so only members that cannot describe the cause remain.
-private val NOT_FOUND_FIELDS = listOf("type", "title", "status", "instance", "code", "traceId")
-
 /**
  * Consume inside RestClient.exchange. A 400/403/404 or 5xx Problem from user-service crosses the boundary only after
  * the contract check in [downstreamProblem], with `instance` set to the browser path and no token text. A 401 crosses
@@ -65,9 +62,10 @@ private fun problem(
     secrets: List<String>,
 ): ResponseEntity<ByteArray> {
     val status = response.statusCode
+    // A 404 must look the same for a hidden and a missing image, so only members that cannot describe the cause remain.
     val relay =
         if (status == HttpStatus.NOT_FOUND) {
-            ProblemRelay(instance, secrets, MAX_PROBLEM_BYTES, NOT_FOUND_FIELDS)
+            ProblemRelay(instance, secrets, MAX_PROBLEM_BYTES, REQUIRED_PROBLEM_FIELDS)
         } else {
             ProblemRelay(instance, secrets, MAX_PROBLEM_BYTES)
         }

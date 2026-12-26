@@ -14,7 +14,9 @@ import jakarta.servlet.Filter
 import jakarta.servlet.http.Cookie
 import jakarta.servlet.http.HttpServletResponse
 import org.assertj.core.api.Assertions.assertThat
+import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.matchesPattern
+import org.hamcrest.Matchers.not
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
@@ -855,14 +857,16 @@ class RelayHttpTest(
         val session = login()
         val problem =
             """{"type":"urn:team-jegl:problem:internal-error","title":"Internal","status":500,"code":"INTERNAL_ERROR",""" +
-                """"traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x","host":"db-1"}"""
+                """"traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x","host":"db-1",""" +
+                """"detail":"SQLException: relation social.follow","errors":[{"pointer":"/x","code":"SQL","detail":"db"}]}"""
         for (path in listOf("/api/v1/me/relationships/$OTHER", "/api/v1/contents/$CONTENT")) {
             stub = Stub(500, "application/problem+json", problem)
             mvc
                 .perform(session.request(HttpMethod.GET, path))
                 .expectProblem(500, "INTERNAL_ERROR", path)
                 .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
-                .andExpect(jsonPath("$.host").doesNotExist())
+                .andExpect(jsonPath("$.length()").value(6))
+                .andExpect(content().string(not(containsString("SQL"))))
         }
     }
 
