@@ -6,23 +6,31 @@ import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.SignedJWT
+import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
+import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
+import org.springframework.http.ResponseEntity
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.registration.ClientRegistration
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.OAuth2AccessToken
+import org.springframework.security.oauth2.core.OAuth2RefreshToken
 import tools.jackson.databind.json.JsonMapper
+import tools.jackson.databind.node.ObjectNode
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class RelayDownstreamTest {
     @Test
@@ -66,6 +74,127 @@ class RelayDownstreamTest {
             assertThatThrownBy { relay.exchange(call, token) }.isInstanceOf(DelegationMissing::class.java)
         }
     }
+
+    @Test
+    fun `contract 5xx Problems keep only the required members on every downstream path`() {
+        for (status in listOf(500, 502, 503, 504)) {
+            val results = exchangeAll { it.reply(status, "$PROBLEM_JSON;charset=UTF-8", serverProblem(status)) }
+            for ((path, result) in results) {
+                assertThat(result.statusCode.value()).describedAs(path).isEqualTo(status)
+                assertThat(result.headers.contentType.toString()).describedAs(path).isEqualTo(PROBLEM_JSON)
+                val body = JsonMapper.builder().build().readTree(result.body) as ObjectNode
+                assertThat(body.propertyNames())
+                    .describedAs(path)
+                    .containsExactlyInAnyOrder("type", "title", "status", "instance", "code", "traceId")
+                assertThat(body.get("status").asInt()).isEqualTo(status)
+                assertThat(body.get("code").asString()).isEqualTo("STORAGE_FAILED")
+                assertThat(body.get("traceId").asString()).isEqualTo(TRACE)
+                assertThat(body.get("instance").asString()).isEqualTo(path)
+                assertThat(result.body!!.decodeToString()).doesNotContain("SQL")
+            }
+        }
+    }
+
+    @Test
+    fun `malformed 5xx token echoes and dropped connections answer a bare 503 on every downstream path`() {
+        val faults =
+            mapOf<String, (HttpExchange) -> Unit>(
+                "wrong media type" to { it.reply(500, "application/json", serverProblem(500)) },
+                "wildcard media type" to { it.reply(500, "application/*", serverProblem(500)) },
+                "html" to { it.reply(502, "text/html", "<html>bad gateway</html>") },
+                "invalid JSON" to { it.reply(500, PROBLEM_JSON, "stack trace") },
+                "status mismatch" to { it.reply(500, PROBLEM_JSON, serverProblem(502)) },
+                "missing members" to { it.reply(503, PROBLEM_JSON, """{"title":"Down","status":503}""") },
+                "token echo" to { it.reply(500, PROBLEM_JSON, serverProblem(500, title = "Failed for $REFRESH_TOKEN")) },
+                "dropped connection" to { it.close() },
+            )
+        for ((name, fault) in faults) {
+            exchangeAll(fault).forEach { (path, result) -> assertBare503(result, "$name $path") }
+        }
+    }
+
+    @Test
+    fun `a refused connection answers a bare 503 on every downstream path`() {
+        val port = ServerSocket(0).use { it.localPort }
+        exchangeAll("http://127.0.0.1:$port").forEach { (path, result) -> assertBare503(result, path) }
+    }
+
+    @Test
+    fun `a response slower than the read timeout answers a bare 503`() {
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            release.await(10, TimeUnit.SECONDS)
+            exchange.close()
+        }
+        server.start()
+        try {
+            val origin = "http://127.0.0.1:${server.address.port}"
+            val route = RELAY_ROUTES.first { it.operationId == "searchTags" }
+            val call = RelayCall(route, emptyMap(), emptyMap(), emptyMap(), null, TAGS)
+            val started = System.nanoTime()
+            val result = downstream(content = origin).exchange(call, client("content-service", CATALOG_READ))
+            assertBare503(result, "read timeout")
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isBetween(Duration.ofSeconds(4), Duration.ofSeconds(9))
+        } finally {
+            release.countDown()
+            server.stop(0)
+        }
+    }
+
+    private fun assertBare503(
+        result: ResponseEntity<ByteArray>,
+        description: String,
+    ) {
+        assertThat(result.statusCode).describedAs(description).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
+        assertThat(result.body).describedAs(description).isNull()
+    }
+
+    private fun exchangeAll(handler: (HttpExchange) -> Unit): Map<String, ResponseEntity<ByteArray>> {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/", handler)
+        server.start()
+        return try {
+            exchangeAll("http://127.0.0.1:${server.address.port}")
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    /** One call per downstream path, keyed by the browser path expected as `instance`. */
+    private fun exchangeAll(origin: String): Map<String, ResponseEntity<ByteArray>> {
+        val relay = downstream(social = origin, content = origin)
+        val profiles = ProfileDownstream(URI.create(origin), JsonMapper.builder().build())
+        val profileToken = client("user-service", "user.profile:read")
+
+        fun call(operationId: String): RelayCall {
+            val route = RELAY_ROUTES.first { it.operationId == operationId }
+            return RelayCall(route, emptyMap(), emptyMap(), emptyMap(), null, route.path)
+        }
+        return mapOf(
+            BLOCKS to relay.exchange(call("listMyBlocks"), client("social-service", SOCIAL_READ)),
+            TAGS to relay.exchange(call("searchTags"), client("content-service", CATALOG_READ)),
+            PROFILE_PATH to profiles.exchange(HttpMethod.GET, emptyList(), null, profileToken),
+            IMAGE_PATH to profiles.image(IMAGE_PATH.split('/')[4], "user", profileToken),
+        )
+    }
+
+    private fun HttpExchange.reply(
+        status: Int,
+        type: String,
+        body: String,
+    ) {
+        responseHeaders.set("Content-Type", type)
+        sendResponseHeaders(status, 0)
+        responseBody.use { it.write(body.toByteArray()) }
+    }
+
+    private fun serverProblem(
+        status: Int,
+        title: String = "Server error",
+    ) = """{"type":"urn:team-jegl:problem:storage-failed","title":"$title","status":$status,"code":"STORAGE_FAILED",""" +
+        """"traceId":"$TRACE","instance":"/internal/x","detail":"SQLException: relation social.follow",""" +
+        """"errors":[{"pointer":"/x","code":"SQL_ERROR","detail":"SQL"}],"host":"db-1","stackTrace":["at db"]}"""
 
     @ParameterizedTest(name = "searchContents: {0} bytes, chunked={1}")
     @CsvSource(
@@ -136,6 +265,7 @@ class RelayDownstreamTest {
         val claims =
             JWTClaimsSet
                 .Builder()
+                .subject("user")
                 .audience(listOf("user-service", audience))
                 .claim("scope", scope)
                 .build()
@@ -151,10 +281,14 @@ class RelayDownstreamTest {
             REGISTRATION,
             "user",
             OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER, token, now, now.plusSeconds(900)),
+            OAuth2RefreshToken(REFRESH_TOKEN, now),
         )
     }
 
     private companion object {
+        const val REFRESH_TOKEN = "refresh-token-value"
+        const val PROBLEM_JSON = "application/problem+json"
+        const val TRACE = "0123456789abcdef0123456789abcdef"
         val KEY = RSAKeyGenerator(2048).generate()
         val REGISTRATION: ClientRegistration =
             ClientRegistration

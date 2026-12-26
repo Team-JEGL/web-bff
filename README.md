@@ -44,6 +44,10 @@ Back-Channel Logout 알림을 처리할 때 Redis에 세션 폐기를 기록하�
 HTTP 503 `DEPENDENCY_UNAVAILABLE`을 반환한다. 세션 요청에서 Redis로 폐기 여부를
 확인하지 못해도 요청 처리를 중단하고 같은 코드의 HTTP 503 Problem을 반환한다(fail-closed).
 
+`logout_token` 서명을 검증할 때 OP의 JWKS를 조회하지 못해도(연결 실패, 시간 초과, 오류 응답 등)
+HTTP 503 `{"error":"DEPENDENCY_UNAVAILABLE"}`을 반환하고 세션을 폐기하지 않는다. 토큰이 유효한지 판단할 수 없으므로
+400 `LOGOUT_TOKEN_INVALID`와 구분한다. JWKS 조회에 성공했지만 토큰의 서명 키가 없으면 400이다.
+
 Back-Channel Logout 엔드포인트의 오류 본문은 Problem이 아니라 `application/json`의 `{"error": "<코드>"}`이다.
 OAuth/OIDC 프로토콜 엔드포인트는 Problem 규약의 예외다. 유효하지 않은 `logout_token`에는 400 `LOGOUT_TOKEN_INVALID`를 반환한다.
 
@@ -60,6 +64,9 @@ PATCH는 `application/merge-patch+json`, 선택적인 `If-Match`, 필수 `X-CSRF
 성공 응답의 `ETag`를 전달하고 모든 응답에 `Cache-Control: no-store`를 적용한다.
 하위 서비스 연결과 응답에는 각각 3초, 5초 제한을 적용한다. 연결·응답 실패는 503 Problem으로 반환한다.
 user-service의 4xx(401 제외)·5xx Problem은 계약 형식에 맞으면 상태 코드, `code`, `traceId`를 유지해 전달하고, 맞지 않으면 503 `DEPENDENCY_UNAVAILABLE`로 바꾼다.
+전달하는 4xx Problem에는 계약 필드만 남긴다. 5xx Problem에서는 내부 오류 문구가 드러나지 않도록 `detail`과 `errors`도 제거하고
+필수 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`)만 전달한다. 이 규칙은 프로필·프로필 이미지·소셜·콘텐츠 경로에 똑같이 적용한다.
+하위 서비스의 `Retry-After` 헤더는 전달하지 않는다.
 
 Access Token 만료 30초 전 또는 최초 하위 401에서 토큰을 1회 갱신한다.
 OP에 연결하지 못해 갱신 요청을 보내지 못했으면(연결 거부, 연결 시간 초과, DNS 조회 실패 등) 세션을 유지하고 503 `DEPENDENCY_UNAVAILABLE`을 반환한다.
@@ -85,6 +92,7 @@ Redis의 세션 잠금은 다음 두 경우에만 잡는다.
 
 1. 세션 잠금 충돌: 같은 세션의 다른 요청이 토큰을 갱신하거나 로그아웃하는 중이다.
 2. 의존 서비스 장애: 하위 서비스의 연결 실패·시간 초과·잘못된 응답, Redis 오류, 토큰 갱신 중 OP 연결 실패 등이다.
+   하위 서비스가 계약 형식의 503 `DEPENDENCY_UNAVAILABLE` Problem을 반환한 경우도 그대로 전달되므로 여기에 포함된다.
 
 두 경우의 상태와 `code`가 같고 잠금 충돌에도 `Retry-After`가 없어 클라이언트는 둘을 구분할 수 없다.
 잠금 충돌은 서버 로그에만 `reason=SESSION_LOCK_BUSY`로 남는다. 이와 별개로 이미지와 콘텐츠 목록의
@@ -94,7 +102,7 @@ Redis의 세션 잠금은 다음 두 경우에만 잡는다.
 
 - GET은 병렬로 보낸다. 503을 받으면 짧은 지연 뒤 횟수를 제한해 재시도하고, `Retry-After`가 있으면 따른다.
 - 쓰기만 직렬화한다. 같은 세션의 쓰기는 앞 쓰기의 응답을 받은 뒤 다음 쓰기를 보낸다.
-- 멱등이 아닌 쓰기는 503을 받아도 자동으로 재시도하지 않는다. 시간 초과라면 하위 서비스가 이미 처리했을 수 있으므로
+- 멱등이 아닌 쓰기는 503이나 하위 서비스에서 전달된 다른 5xx를 받아도 자동으로 재시도하지 않는다. 시간 초과라면 하위 서비스가 이미 처리했을 수 있으므로
   현재 상태를 다시 조회한 뒤 재시도 여부를 정한다.
 
 세션 잠금은 2분 임대이고, 잡고 있는 동안 임대 시간의 3분의 1(40초)마다 백그라운드에서 다시 2분으로 늘린다.
@@ -109,9 +117,9 @@ OP에 갱신 요청을 보낸 뒤 결과를 저장하지 못한 세션은 같은
 `userId`가 소문자 UUID v7이 아니면 하위 호출 전에 400 `VALIDATION_FAILED`를 반환한다.
 200 응답은 JPEG·PNG·WebP 원본 바이트를 최대 5 MiB까지 그대로 전달하고
 `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`을 붙인다.
-하위 400·403·404 Problem은 계약 형식을 검사해 계약 필드만 남기고 `instance`를 브라우저 경로로 바꿔 전달한다.
-비공개 이미지와 없는 이미지는 하위에서 같은 404이므로, 404에서는 원인을 담을 수 있는 `detail`과 `errors`도 제거한다.
-형식이 맞지 않는 Problem, 하위 5xx·연결 실패·상한 초과는 503 `DEPENDENCY_UNAVAILABLE`이다.
+하위 400·403·404와 5xx Problem은 상태 코드, `code`, `traceId`를 유지한다. 계약 형식을 검사해 계약 필드만 남기고 `instance`를 브라우저 경로로 바꿔 전달한다.
+비공개 이미지와 없는 이미지는 하위에서 같은 404이므로, 5xx와 마찬가지로 404에서도 원인을 담을 수 있는 `detail`과 `errors`를 제거한다.
+형식이 맞지 않는 Problem(5xx 포함), 그 밖의 상태, 연결 실패·시간 초과·상한 초과는 503 `DEPENDENCY_UNAVAILABLE`이다.
 
 이미지 GET은 BFF 인스턴스마다 동시 처리 한도 8건을 둔다(`bff.profile-image.max-concurrent`,
 환경 변수 `BFF_PROFILE_IMAGE_MAX_CONCURRENT`). 한도를 넘으면 하위 호출 없이 즉시 503
@@ -142,9 +150,9 @@ BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경
 경로 변수(`userId`, `contentId`, `reviewId`)는 소문자 UUID v7이어야 하고, 계약에 있는 쿼리 파라미터와 헤더만 전달한다.
 상태 변경 요청에는 프로필과 같은 Origin·`X-CSRF-Token` 검사를 적용한다. 쿠키나 CSRF 헤더는 하위로 보내지 않는다.
 성공 응답은 JSON 객체만 전달하고 `ETag`와 content-service의 `Location`만 넘긴다.
-하위 4xx는 계약 Problem 스키마로 검사한다. 필드 타입·형식·길이가 맞고 `errors` 항목이 정확히 FieldError(`pointer`, `code`, `detail`)일 때만
-계약 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`, `detail`, `errors`)를 전달하고, 확장 필드는 버린다. 맞지 않으면 503이다.
-5xx, 형식이 맞지 않는 응답, 세션 토큰이 섞인 응답, 연결 실패는 하위 세부 정보 없이 503 `DEPENDENCY_UNAVAILABLE`로 반환한다.
+하위 4xx(401 제외)와 5xx는 계약 Problem 스키마로 검사하고, 맞으면 상태 코드, `code`, `traceId`를 유지한다. 필드 타입·형식·길이가 맞고 `errors` 항목이 정확히 FieldError(`pointer`, `code`, `detail`)일 때만
+계약 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`, `detail`, `errors`)를 전달하고, 확장 필드는 버린다. 5xx에서는 `detail`과 `errors`도 버린다. 맞지 않으면 503이다.
+형식이 맞지 않는 응답(5xx 포함), 세션 토큰이 섞인 응답, 연결 실패·시간 초과는 하위 세부 정보 없이 503 `DEPENDENCY_UNAVAILABLE`로 반환한다.
 base URL을 지정하지 않은 서비스의 경로도 503을 반환한다. 토큰 갱신, 401 재시도, 세션 잠금과 503 처리는 프로필 경로와 같다.
 관리자 경로(카테고리 관리, 검수)와 데스크톱 Bearer 경로는 열지 않는다.
 
