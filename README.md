@@ -42,7 +42,10 @@ BFF는 OIDC discovery의 JWKS로 RS256 서명을 검증하고 기존 `BFF_ISSUER
 
 Back-Channel Logout 알림을 처리할 때 Redis에 세션 폐기를 기록하지 못하면
 HTTP 503 `DEPENDENCY_UNAVAILABLE`을 반환한다. 세션 요청에서 Redis로 폐기 여부를
-확인하지 못해도 요청 처리를 중단하고 같은 HTTP 503을 반환한다(fail-closed).
+확인하지 못해도 요청 처리를 중단하고 같은 코드의 HTTP 503 Problem을 반환한다(fail-closed).
+
+Back-Channel Logout 엔드포인트의 오류 본문은 Problem이 아니라 `application/json`의 `{"error": "<코드>"}`이다.
+OAuth/OIDC 프로토콜 엔드포인트는 Problem 규약의 예외다. 유효하지 않은 `logout_token`에는 400 `LOGOUT_TOKEN_INVALID`를 반환한다.
 
 ## 본인 프로필
 
@@ -56,10 +59,13 @@ PATCH는 `application/merge-patch+json`, 선택적인 `If-Match`, 필수 `X-CSRF
 브라우저 출처는 `Origin` 또는 Origin이 없는 경우 `Sec-Fetch-Site: same-origin`으로 검사한다.
 성공 응답의 `ETag`를 전달하고 모든 응답에 `Cache-Control: no-store`를 적용한다.
 하위 서비스 연결과 응답에는 각각 3초, 5초 제한을 적용한다. 연결·응답 실패는 503 Problem으로 반환한다.
+user-service의 4xx(401 제외)·5xx Problem은 계약 형식에 맞으면 상태 코드, `code`, `traceId`를 유지해 전달하고, 맞지 않으면 503 `DEPENDENCY_UNAVAILABLE`로 바꾼다.
 
 Access Token 만료 30초 전 또는 최초 하위 401에서 토큰을 1회 갱신한다.
-OP가 `invalid_grant`를 반환하거나 갱신한 JWT가 검증에 실패하면 세션을 폐기한다.
-전송 오류·타임아웃·OP 5xx에서는 세션을 유지하고 503 `DEPENDENCY_UNAVAILABLE`을 반환한다.
+OP에 연결하지 못해 갱신 요청을 보내지 못했으면(연결 거부, 연결 시간 초과, DNS 조회 실패 등) 세션을 유지하고 503 `DEPENDENCY_UNAVAILABLE`을 반환한다.
+그 밖에 OP와의 갱신이 실패하면 세션을 폐기하고 401 `BFF_SESSION_REQUIRED`를 반환한다. OP의 OAuth 오류(`invalid_grant`, `invalid_client` 등)와 5xx,
+요청을 보낸 뒤의 연결 끊김·응답 시간 초과, 갱신한 토큰의 검증 실패가 여기에 해당한다.
+요청을 보낸 뒤에는 OP가 refresh token을 이미 교체했을 수 있다. 이전 토큰을 다시 보내면 OP가 재사용으로 감지해 세션을 폐기하므로 재시도하지 않는다.
 갱신된 토큰이 하위 서비스에서 다시 거부되면 세션을 유지하고 401 `BFF_SESSION_REQUIRED`를 반환한다.
 
 ### 세션 잠금과 503 처리
@@ -78,7 +84,7 @@ Redis의 세션 잠금은 다음 두 경우에만 잡는다.
 위 경로에서 503 `DEPENDENCY_UNAVAILABLE`이 나오는 원인은 크게 두 가지다.
 
 1. 세션 잠금 충돌: 같은 세션의 다른 요청이 토큰을 갱신하거나 로그아웃하는 중이다.
-2. 의존 서비스 장애: 하위 서비스의 연결 실패·시간 초과·잘못된 응답이나 Redis 오류 등이다.
+2. 의존 서비스 장애: 하위 서비스의 연결 실패·시간 초과·잘못된 응답, Redis 오류, 토큰 갱신 중 OP 연결 실패 등이다.
 
 두 경우의 상태와 `code`가 같고 잠금 충돌에도 `Retry-After`가 없어 클라이언트는 둘을 구분할 수 없다.
 잠금 충돌은 서버 로그에만 `reason=SESSION_LOCK_BUSY`로 남는다. 이와 별개로 이미지와 콘텐츠 목록의

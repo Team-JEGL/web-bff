@@ -39,6 +39,9 @@ paths:
         '503':
           description: DEPENDENCY_UNAVAILABLE or a user-service 503 Problem
           $ref: '#/components/responses/Problem'
+        '5XX':
+          description: Other user-service 5xx Problem (e.g. 500 INTERNAL_ERROR) forwarded with its original status, code and traceId
+          $ref: '#/components/responses/Problem'
 components:
   securitySchemes:
     bffSession:
