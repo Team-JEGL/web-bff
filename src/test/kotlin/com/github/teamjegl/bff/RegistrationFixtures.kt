@@ -8,10 +8,10 @@ import com.nimbusds.jose.Payload
 import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jwt.JWTClaimsSet
-import java.time.Instant
-import java.util.Date
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import java.time.Instant
+import java.util.Date
 
 @Volatile internal var deletedSid: String? = null
 
@@ -70,9 +70,10 @@ internal fun HttpExchange.issuerJson(
     responseBody.use { it.write(bytes) }
 }
 
+internal const val SESSION_TEST_SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
+
 internal fun signTestToken(
     issuer: String,
-    subject: String,
     audience: Any,
     key: RSAKey,
     type: JOSEObjectType?,
@@ -83,7 +84,7 @@ internal fun signTestToken(
         JWTClaimsSet
             .Builder()
             .issuer(issuer)
-            .subject(subject)
+            .subject(SESSION_TEST_SUBJECT)
             .issueTime(Date.from(now))
             .expirationTime(Date.from(now.plusSeconds(900)))
             .apply(claims)
@@ -100,4 +101,3 @@ internal fun signTestToken(
     signed.sign(RSASSASigner(key))
     return signed.serialize()
 }
-

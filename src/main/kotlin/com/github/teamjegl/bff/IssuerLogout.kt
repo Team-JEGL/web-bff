@@ -11,8 +11,8 @@ import org.springframework.stereotype.Component
 import org.springframework.util.LinkedMultiValueMap
 import org.springframework.web.client.RestClient
 import org.springframework.web.client.RestClientException
-import org.springframework.web.util.UriComponentsBuilder
 import java.net.URI
+import java.time.Instant
 import java.util.function.Function
 
 @Component
@@ -26,14 +26,6 @@ class IssuerLogout(
     private val revocationUri = endpoint(registration, "revocation_endpoint")
     private val assertion = NimbusJwtClientAuthenticationParametersConverter<OAuth2RefreshTokenGrantRequest>(clientKey)
     private val client = RestClient.builder().requestFactory(oidcRequestFactory()).build()
-    val redirectUri: URI =
-        UriComponentsBuilder
-            .fromUri(endpoint(registration, "end_session_endpoint"))
-            .queryParam("client_id", "{client}")
-            .queryParam("post_logout_redirect_uri", "{redirect}")
-            .encode()
-            .buildAndExpand(registration.clientId, policy.postLogoutRedirectUri.toString())
-            .toUri()
 
     // The OP requires an active refresh grant to look up a session. Delete it before RFC 7009.
     fun finish(
@@ -42,7 +34,7 @@ class IssuerLogout(
     ): URI? {
         if ("auth.session:manage" !in policy.scopes) {
             revoke(authorizedClient)
-            return redirectUri
+            return null
         }
         val stored = authorizedClient ?: return null
         return terminate(stored, subject)
@@ -55,12 +47,8 @@ class IssuerLogout(
         var current = stored
         return try {
             val sid = accessTokenSid(stored)?.takeIf { Regex(UUID7_PATTERN).matches(it) } ?: return null
-            if (stored.accessToken.expiresAt?.isAfter(
-                    java.time.Instant
-                        .now()
-                        .plusSeconds(30),
-                ) != true
-            ) {
+            val refreshThreshold = Instant.now().plusSeconds(30)
+            if (stored.accessToken.expiresAt?.isAfter(refreshThreshold) != true) {
                 val rotated = refresh.rotate(stored, subject, sid) as? RefreshOutcome.Rotated ?: return null
                 current = rotated.client
             }

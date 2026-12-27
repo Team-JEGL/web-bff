@@ -178,7 +178,7 @@ class SessionHttpTest(
             mvc
                 .perform(get("/api/v1/session").cookie(signedIn))
                 .andExpect(jsonPath("$.authenticated").value(true))
-                .andExpect(jsonPath("$.user.userId").value(SUBJECT))
+                .andExpect(jsonPath("$.user.userId").value(SESSION_TEST_SUBJECT))
                 .andExpect(jsonPath("$.user.roles[0]").value("USER"))
                 .andExpect(jsonPath("$.user.mfaAuthenticated").value(true))
                 .andReturn()
@@ -244,7 +244,7 @@ class SessionHttpTest(
     override fun verifyImageToken(token: String) {
         val jwt = SignedJWT.parse(token)
         assertThat(jwt.verify(RSASSAVerifier(signingKey.toRSAPublicKey()))).isTrue()
-        assertThat(jwt.jwtClaimsSet.subject).isEqualTo(SUBJECT)
+        assertThat(jwt.jwtClaimsSet.subject).isEqualTo(SESSION_TEST_SUBJECT)
     }
 
     @Test
@@ -403,7 +403,7 @@ class SessionHttpTest(
         }
     }
 
-    override fun accountLogin(sid: String?): Cookie = loginCookie(sid ?: SUBJECT)
+    override fun accountLogin(sid: String?): Cookie = loginCookie(sid ?: SESSION_TEST_SUBJECT)
 
     @Test
     fun `profile bounds a stalled downstream response without blocking other requests on the same session`() {
@@ -557,7 +557,7 @@ class SessionHttpTest(
         val sessionCookie = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
         val now = Instant.now()
         val access = OAuth2AccessToken(OAuth2AccessToken.TokenType.BEARER, "opaque-token", now, now.plusSeconds(60))
-        val client = OAuth2AuthorizedClient(registration, SUBJECT, access)
+        val client = OAuth2AuthorizedClient(registration, SESSION_TEST_SUBJECT, access)
         doReturn(client).`when`(authorizedClients).loadAuthorizedClient<OAuth2AuthorizedClient>(any(), any(), any())
 
         mvc
@@ -723,8 +723,6 @@ class SessionHttpTest(
         return anonymous to callback
     }
 
-
-
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
 
     private enum class RefreshFault {
@@ -756,7 +754,6 @@ class SessionHttpTest(
         @Volatile
         private var imageScope: String? = null
 
-        private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
         private const val LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 
         @Volatile
@@ -1020,7 +1017,7 @@ class SessionHttpTest(
             exchange.responseHeaders.set("ETag", "\"profile-1\"")
             exchange.responseHeaders.set("Authorization", bearer)
             exchange.responseHeaders.set("Set-Cookie", "upstream=hidden")
-            exchange.issuerJson("""{"userId":"$SUBJECT","nickname":"player","accessToken":"${bearer.substringAfter(' ')}"}""")
+            exchange.issuerJson("""{"userId":"$SESSION_TEST_SUBJECT","nickname":"player","accessToken":"${bearer.substringAfter(' ')}"}""")
         }
 
         private fun profileCode(status: Int) =
@@ -1030,7 +1027,7 @@ class SessionHttpTest(
             exchange: HttpExchange,
             status: Int,
         ) {
-            if (status == 200) return exchange.issuerJson("""{"userId":"$SUBJECT","nickname":"player"}""")
+            if (status == 200) return exchange.issuerJson("""{"userId":"$SESSION_TEST_SUBJECT","nickname":"player"}""")
             val code = profileCode(status)
             val type = code.lowercase().replace('_', '-')
             exchange.issuerJson(
@@ -1085,9 +1082,7 @@ class SessionHttpTest(
             key: RSAKey = signingKey,
             type: JOSEObjectType? = null,
             claims: JWTClaimsSet.Builder.() -> Unit,
-        ): String {
-            return signTestToken(issuer, SUBJECT, audience, key, type, claims)
-        }
+        ): String = signTestToken(issuer, audience, key, type, claims)
 
         @JvmStatic
         @DynamicPropertySource

@@ -625,7 +625,8 @@ class SessionLockConcurrencyTest(
                 .content("logout_token=$token"),
         )
 
-    private fun login(sid: String = UUID.randomUUID().toString()): Cookie = loginWithCookie(null, sid)
+    private fun login(sid: String = "01a22161-fe80-7000-8000-" + UUID.randomUUID().toString().takeLast(12)): Cookie =
+        loginWithCookie(null, sid)
 
     private fun loginWithCookie(
         existing: Cookie?,
@@ -742,6 +743,7 @@ class SessionLockConcurrencyTest(
             server.createContext("/jwks") { it.writeJson(JWKSet(signingKey.toPublicJWK()).toString()) }
             server.createContext("/token", ::token)
             server.createContext("/revoke", ::revoke)
+            installAccountHandlers(server)
             server.createContext("/api/v1/profiles/me", ::profile)
             server.start()
         }
@@ -870,7 +872,7 @@ class SessionLockConcurrencyTest(
                 "bff.browser-origin" to { "https://platform.invalid" },
                 "bff.session-lifetime" to { "8h" },
                 "bff.idle-timeout" to { "30m" },
-                "bff.scopes" to { "openid,auth.account:read" },
+                "bff.scopes" to { "openid,auth.account:read,auth.session:manage" },
                 "bff.access-token-audience" to { "auth-service" },
                 "bff.post-logout-redirect-uri" to { "https://platform.invalid/" },
             ).forEach { (name, supplier) -> registry.add(name) { supplier() } }
