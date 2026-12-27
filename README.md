@@ -18,6 +18,7 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 | `BFF_CLIENT_ID` | OP에 등록된 client ID. 기본값 `web-bff` |
 | `BFF_USER_SERVICE_BASE_URL` | user-service의 HTTP(S) origin. 경로·쿼리 없이 지정 |
 | `BFF_SOCIAL_SERVICE_BASE_URL` | 선택. social-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `social.relationship:read`·`social.relationship:write`가 있어야 기동한다 |
+| `BFF_COMMUNITY_SERVICE_BASE_URL` | 선택. community-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `community.space:read`와 `community.space:write`가 필요하다 |
 | `BFF_CONTENT_SERVICE_BASE_URL` | 선택. content-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `content.catalog:read`·`content.catalog:write`가 있어야 기동한다 |
 
 OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callback`을 등록한다.
@@ -213,3 +214,16 @@ java -Xms512m -Xmx1g -jar build/libs/web-bff-0.1.0-SNAPSHOT.jar
 
 `./gradlew build`는 Redis Testcontainers와 모의 OIDC 발급자 통합 테스트,
 ktlint, detekt, Kover 커버리지 검사를 실행한다.
+
+## Community 사용자 API (C2)
+
+ai-team `community-v0.2.0`(4a7724f)과 community-service `contracts/openapi/community-service.openapi.yaml`(7436e10)의
+1차 사용자 작업 23개를 같은 경로로 중계한다. 세션 토큰에 `community-service` audience와
+GET은 `community.space:read`, POST·PATCH·DELETE는 `community.space:write`가 필요하다.
+실제 발급 설정은 별도다. 주소는 경로·쿼리 없는 origin만 허용한다.
+
+- 개설 요청·조회는 `/api/v1/space-openings`와 그 하위 ID 경로를 사용한다. 1차 동기 개설(201)의 상대 Location만 허용한다.
+- `/api/v1/me/spaces`와 `/api/v1/spaces/{spaceId}` 아래의 공간 정보·상태 전환·정책·역할·멤버·가입 신청(`join-requests`)·초대를 지원한다.
+- `/api/v1/me/space-invitations`에서 내 초대를 조회·거절·수락한다.
+- 별도 모집 API는 두 계약에 없다. 관리자·접근 판정·내부 API·2차 하위 공간 및 외부 연동은 중계하지 않는다.
+  공간별 역할과 가입 가능 여부는 community-service가 판정한다.

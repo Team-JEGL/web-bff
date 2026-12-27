@@ -42,6 +42,9 @@ class RelayDownstreamTest {
         assertThatThrownBy { downstream(content = "https://content.invalid", scopes = setOf("openid", CATALOG_WRITE)) }
             .hasMessageContaining(CATALOG_READ)
         downstream(social = "https://social.invalid", scopes = setOf("openid", SOCIAL_READ, SOCIAL_WRITE))
+        assertThatThrownBy { downstream(community = "https://community.invalid", scopes = setOf("openid", SPACE_READ)) }
+            .hasMessageContaining(SPACE_WRITE)
+        downstream(community = "https://community.invalid", scopes = setOf("openid", SPACE_READ, SPACE_WRITE))
     }
 
     @Test
@@ -163,7 +166,7 @@ class RelayDownstreamTest {
 
     /** One call per downstream path, keyed by the browser path expected as `instance`. */
     private fun exchangeAll(origin: String): Map<String, ResponseEntity<ByteArray>> {
-        val relay = downstream(social = origin, content = origin)
+        val relay = downstream(social = origin, content = origin, community = origin)
         val profiles = ProfileDownstream(URI.create(origin), JsonMapper.builder().build())
         val profileToken = client("user-service", "user.profile:read")
 
@@ -172,6 +175,7 @@ class RelayDownstreamTest {
             return RelayCall(route, emptyMap(), emptyMap(), emptyMap(), null, route.path)
         }
         return mapOf(
+            MY_SPACES to relay.exchange(call("listMySpaces"), client("community-service", SPACE_READ)),
             BLOCKS to relay.exchange(call("listMyBlocks"), client("social-service", SOCIAL_READ)),
             TAGS to relay.exchange(call("searchTags"), client("content-service", CATALOG_READ)),
             PROFILE_PATH to profiles.exchange(HttpMethod.GET, emptyList(), null, profileToken),
@@ -243,8 +247,9 @@ class RelayDownstreamTest {
     private fun downstream(
         social: String = "",
         content: String = "",
-        scopes: Set<String> = setOf("openid", SOCIAL_READ, SOCIAL_WRITE, CATALOG_READ, CATALOG_WRITE),
-    ) = RelayDownstream(social, content, policy(scopes), JsonMapper.builder().build())
+        community: String = "",
+        scopes: Set<String> = setOf("openid", SOCIAL_READ, SOCIAL_WRITE, CATALOG_READ, CATALOG_WRITE, SPACE_READ, SPACE_WRITE),
+    ) = RelayDownstream(social, content, policy(scopes), JsonMapper.builder().build(), community)
 
     private fun policy(scopes: Set<String>) =
         BffPolicy(

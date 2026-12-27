@@ -11,6 +11,7 @@ import org.springframework.security.web.servlet.util.matcher.PathPatternRequestM
 enum class RelayService(
     val audience: String,
 ) {
+    COMMUNITY("community-service"),
     SOCIAL("social-service"),
     CONTENT("content-service"),
 }
@@ -40,6 +41,26 @@ internal const val CATEGORIES = "/api/v1/categories"
 internal const val CONTENT_LIKE = "$CONTENT_ID/like"
 internal const val CONTENT_REVIEWS = "$CONTENT_ID/reviews"
 internal const val CONTENT_REVIEW = "$CONTENT_REVIEWS/{reviewId}"
+
+internal const val SPACE_READ = "community.space:read"
+internal const val SPACE_WRITE = "community.space:write"
+internal const val OPENINGS = "/api/v1/space-openings"
+internal const val OPENING = "/api/v1/space-openings/{openingId}"
+internal const val MY_SPACES = "/api/v1/me/spaces"
+internal const val SPACE = "/api/v1/spaces/{spaceId}"
+internal const val SPACE_STATUS = "/api/v1/spaces/{spaceId}/status-transitions"
+internal const val SPACE_POLICY = "/api/v1/spaces/{spaceId}/policy"
+internal const val SPACE_ROLES = "/api/v1/spaces/{spaceId}/roles"
+internal const val SPACE_MEMBERS = "/api/v1/spaces/{spaceId}/members"
+internal const val SPACE_MEMBER = "/api/v1/spaces/{spaceId}/members/{userId}"
+internal const val JOIN_REQUESTS = "/api/v1/spaces/{spaceId}/join-requests"
+internal const val JOIN_REQUEST = "/api/v1/spaces/{spaceId}/join-requests/{joinRequestId}"
+internal const val JOIN_APPROVAL = "/api/v1/spaces/{spaceId}/join-requests/{joinRequestId}/approval"
+internal const val INVITATIONS = "/api/v1/spaces/{spaceId}/invitations"
+internal const val INVITATION = "/api/v1/spaces/{spaceId}/invitations/{invitationId}"
+internal const val MY_INVITATIONS = "/api/v1/me/space-invitations"
+internal const val MY_INVITATION = "/api/v1/me/space-invitations/{invitationId}"
+internal const val ACCEPT_INVITATION = "/api/v1/me/space-invitations/{invitationId}/acceptance"
 
 internal const val DEFAULT_RESPONSE_BYTES = 256 * 1024
 
@@ -88,6 +109,114 @@ private fun social(
 
 internal val RELAY_ROUTES: List<RelayRoute> =
     listOf(
+        RelayRoute(
+            "requestSpaceOpening",
+            HttpMethod.POST,
+            OPENINGS,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            setOf(HttpStatus.CREATED),
+            body = MediaType.APPLICATION_JSON,
+            requestHeaders = setOf(IDEMPOTENCY_KEY),
+        ),
+        RelayRoute("getSpaceOpening", HttpMethod.GET, OPENING, RelayService.COMMUNITY, SPACE_READ, OK),
+        RelayRoute("listMySpaces", HttpMethod.GET, MY_SPACES, RelayService.COMMUNITY, SPACE_READ, OK, CURSOR_PAGE + "type"),
+        RelayRoute("getSpace", HttpMethod.GET, SPACE, RelayService.COMMUNITY, SPACE_READ, OK),
+        RelayRoute(
+            "updateSpace",
+            HttpMethod.PATCH,
+            SPACE,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            OK,
+            body = MediaType.parseMediaType(MERGE_PATCH),
+            requestHeaders = setOf(HttpHeaders.IF_MATCH),
+        ),
+        RelayRoute(
+            "changeSpaceStatus",
+            HttpMethod.POST,
+            SPACE_STATUS,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            OK,
+            body = MediaType.APPLICATION_JSON,
+            requestHeaders = setOf(IDEMPOTENCY_KEY),
+        ),
+        RelayRoute("getSpacePolicy", HttpMethod.GET, SPACE_POLICY, RelayService.COMMUNITY, SPACE_READ, OK),
+        RelayRoute(
+            "updateSpacePolicy",
+            HttpMethod.PATCH,
+            SPACE_POLICY,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            OK,
+            body = MediaType.parseMediaType(MERGE_PATCH),
+            requestHeaders = setOf(HttpHeaders.IF_MATCH),
+        ),
+        RelayRoute("listSpaceRoles", HttpMethod.GET, SPACE_ROLES, RelayService.COMMUNITY, SPACE_READ, OK),
+        RelayRoute("listSpaceMembers", HttpMethod.GET, SPACE_MEMBERS, RelayService.COMMUNITY, SPACE_READ, OK, CURSOR_PAGE),
+        RelayRoute("getSpaceMembership", HttpMethod.GET, SPACE_MEMBER, RelayService.COMMUNITY, SPACE_READ, OK),
+        RelayRoute(
+            "changeSpaceMemberRole",
+            HttpMethod.PATCH,
+            SPACE_MEMBER,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            OK,
+            body = MediaType.APPLICATION_JSON,
+        ),
+        RelayRoute("removeSpaceMember", HttpMethod.DELETE, SPACE_MEMBER, RelayService.COMMUNITY, SPACE_WRITE, NO_CONTENT),
+        RelayRoute(
+            "createSpaceJoinRequest",
+            HttpMethod.POST,
+            JOIN_REQUESTS,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            setOf(HttpStatus.CREATED),
+            requestHeaders = setOf(IDEMPOTENCY_KEY),
+        ),
+        RelayRoute(
+            "listSpaceJoinRequests",
+            HttpMethod.GET,
+            JOIN_REQUESTS,
+            RelayService.COMMUNITY,
+            SPACE_READ,
+            OK,
+            CURSOR_PAGE + "status",
+        ),
+        RelayRoute("closeSpaceJoinRequest", HttpMethod.DELETE, JOIN_REQUEST, RelayService.COMMUNITY, SPACE_WRITE, NO_CONTENT),
+        RelayRoute("approveSpaceJoinRequest", HttpMethod.POST, JOIN_APPROVAL, RelayService.COMMUNITY, SPACE_WRITE, OK),
+        RelayRoute(
+            "createSpaceInvitation",
+            HttpMethod.POST,
+            INVITATIONS,
+            RelayService.COMMUNITY,
+            SPACE_WRITE,
+            setOf(HttpStatus.OK, HttpStatus.CREATED),
+            body = MediaType.APPLICATION_JSON,
+            requestHeaders = setOf(IDEMPOTENCY_KEY),
+        ),
+        RelayRoute(
+            "listSpaceInvitations",
+            HttpMethod.GET,
+            INVITATIONS,
+            RelayService.COMMUNITY,
+            SPACE_READ,
+            OK,
+            CURSOR_PAGE + "status",
+        ),
+        RelayRoute("revokeSpaceInvitation", HttpMethod.DELETE, INVITATION, RelayService.COMMUNITY, SPACE_WRITE, NO_CONTENT),
+        RelayRoute(
+            "listMySpaceInvitations",
+            HttpMethod.GET,
+            MY_INVITATIONS,
+            RelayService.COMMUNITY,
+            SPACE_READ,
+            OK,
+            CURSOR_PAGE + "status",
+        ),
+        RelayRoute("declineSpaceInvitation", HttpMethod.DELETE, MY_INVITATION, RelayService.COMMUNITY, SPACE_WRITE, NO_CONTENT),
+        RelayRoute("acceptSpaceInvitation", HttpMethod.POST, ACCEPT_INVITATION, RelayService.COMMUNITY, SPACE_WRITE, OK),
         social("listMyFollowing", HttpMethod.GET, FOLLOWING, CURSOR_PAGE + "state"),
         social("followUser", HttpMethod.PUT, FOLLOWING_USER),
         social("unfollowUser", HttpMethod.DELETE, FOLLOWING_USER),

@@ -86,7 +86,7 @@ class RelayHttpTest(
         issuerSubject = SUBJECT
         viewerStub = null
         accessScope = ALL_SCOPES
-        accessAudience = listOf("user-service", "social-service", "content-service")
+        accessAudience = listOf("user-service", "social-service", "content-service", "community-service")
         rejectedCalls = 0
         accessExpiresIn = 900
         downstreamDelay = 0
@@ -94,6 +94,51 @@ class RelayHttpTest(
         refreshCalls.set(0)
         onDownstream = null
         onRefresh = null
+    }
+
+    @Nested
+    inner class Community {
+        @Test
+        fun `community operations relay only contract inputs to the community origin`() {
+            val session = login()
+            val routes = RELAY_ROUTES.filter { it.service == RelayService.COMMUNITY }
+            assertThat(routes).hasSize(23)
+            for (route in routes) {
+                received.clear()
+                val path = route.path.replace(Regex("[{][a-zA-Z]+[}]"), OTHER)
+                val call = session.request(route.method, path).header("Authorization", "Bearer browser")
+                call.header("If-Match", "tag").header("Idempotency-Key", "key")
+                for (key in listOf("cursor", "limit", "status", "type", "admin")) call.param(key, "x")
+                route.body?.let { call.contentType(it).content("{}") }
+                for (success in route.success) {
+                    stub = if (success.value() == 204) null else Stub(success.value(), "application/json", "{}")
+                    mvc.perform(call).andExpect(status().`is`(success.value()))
+                    val sent = received.removeAt(0)
+                    assertThat(sent.service).isEqualTo("community")
+                    assertThat(sent.path).isEqualTo(path)
+                    assertThat(sent.method).isEqualTo(route.method.name())
+                    assertThat(sent.token).startsWith("ey")
+                    assertThat(sent.forbiddenHeaders).isEmpty()
+                    assertThat(sent.query?.split('&').orEmpty()).containsExactlyInAnyOrderElementsOf(route.query.map { "$it=x" })
+                    assertThat(sent.ifMatch).isEqualTo("tag".takeIf { "If-Match" in route.requestHeaders })
+                    assertThat(sent.idempotencyKey).isEqualTo("key".takeIf { IDEMPOTENCY_KEY in route.requestHeaders })
+                    assertThat(sent.body).isEqualTo(if (route.body == null) "" else "{}")
+                }
+            }
+        }
+
+        @Test
+        fun `community requires session and CSRF and masks malformed errors`() {
+            mvc.perform(get(MY_SPACES)).expectProblem(401, "BFF_SESSION_REQUIRED", MY_SPACES)
+            val session = login()
+            val path = "/api/v1/spaces/$OTHER/join-requests"
+            mvc
+                .perform(request(HttpMethod.POST, path).cookie(session.cookie).header("Origin", ORIGIN))
+                .expectProblem(403, "BFF_CSRF_INVALID", path)
+            assertThat(received).isEmpty()
+            stub = Stub(502, "text/html", "internal")
+            mvc.perform(session.request(HttpMethod.GET, MY_SPACES)).expectProblem(503, "DEPENDENCY_UNAVAILABLE", MY_SPACES)
+        }
     }
 
     @Test
@@ -601,6 +646,8 @@ class RelayHttpTest(
     fun `a session token without the route audience or scope is never sent downstream`() {
         val cases =
             listOf(
+                Triple(ALL_SCOPES.replace(SPACE_READ, ""), HttpMethod.GET, "/api/v1/me/spaces"),
+                Triple(ALL_SCOPES.replace(SPACE_WRITE, ""), HttpMethod.POST, "/api/v1/spaces/$OTHER/join-requests"),
                 Triple(ALL_SCOPES.replace("social.relationship:read", ""), HttpMethod.GET, "/api/v1/me/following"),
                 Triple(ALL_SCOPES.replace("social.relationship:write", ""), HttpMethod.PUT, "/api/v1/me/blocks/$OTHER"),
                 Triple(ALL_SCOPES.replace("content.catalog:read", ""), HttpMethod.GET, "/api/v1/contents"),
@@ -618,6 +665,7 @@ class RelayHttpTest(
         }
         accessScope = ALL_SCOPES
         accessAudience = listOf("user-service", "content-service")
+        mvc.perform(login().request(HttpMethod.GET, MY_SPACES)).expectProblem(403, "BFF_FORBIDDEN", MY_SPACES)
         login().let {
             mvc
                 .perform(
@@ -655,6 +703,12 @@ class RelayHttpTest(
         val session = login()
         val hidden =
             listOf(
+                HttpMethod.POST to "/api/v1/admin/spaces/$OTHER/status-transitions",
+                HttpMethod.POST to "/api/v1/access-decisions",
+                HttpMethod.GET to "/api/v1/internal/spaces/$OTHER",
+                HttpMethod.GET to "/api/v1/spaces/$OTHER/children",
+                HttpMethod.GET to "/api/v1/spaces/$OTHER/external-bindings",
+                HttpMethod.DELETE to "/api/v1/spaces/$OTHER",
                 HttpMethod.POST to "/api/v1/tags",
                 HttpMethod.POST to "/api/v1/categories",
                 HttpMethod.PATCH to "/api/v1/categories/movie",
@@ -853,13 +907,13 @@ class RelayHttpTest(
     }
 
     @Test
-    fun `contract 5xx Problems from social and content keep status code and traceId`() {
+    fun `contract 5xx Problems from delegated services keep status code and traceId`() {
         val session = login()
         val problem =
             """{"type":"urn:team-jegl:problem:internal-error","title":"Internal","status":500,"code":"INTERNAL_ERROR",""" +
                 """"traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x","host":"db-1",""" +
                 """"detail":"SQLException: relation social.follow","errors":[{"pointer":"/x","code":"SQL","detail":"db"}]}"""
-        for (path in listOf("/api/v1/me/relationships/$OTHER", "/api/v1/contents/$CONTENT")) {
+        for (path in listOf("/api/v1/me/relationships/$OTHER", "/api/v1/contents/$CONTENT", MY_SPACES)) {
             stub = Stub(500, "application/problem+json", problem)
             mvc
                 .perform(session.request(HttpMethod.GET, path))
@@ -1061,20 +1115,6 @@ class RelayHttpTest(
             (listOf(first) + others).map { it.get(10, TimeUnit.SECONDS) }
         }
 
-    private fun ResultActions.expectProblem(
-        statusCode: Int,
-        code: String,
-        path: String,
-    ): ResultActions =
-        andExpect(status().`is`(statusCode))
-            .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
-            .andExpect(jsonPath("$.type").value("urn:team-jegl:problem:${code.lowercase().replace('_', '-')}"))
-            .andExpect(jsonPath("$.status").value(statusCode))
-            .andExpect(jsonPath("$.instance").value(path))
-            .andExpect(jsonPath("$.code").value(code))
-            .andExpect(jsonPath("$.traceId").value(matchesPattern("[0-9a-f]{32}")))
-            .andExpect(header().string("Cache-Control", "no-store"))
-
     private class Session(
         val cookie: Cookie,
         val csrf: String,
@@ -1124,28 +1164,6 @@ class RelayHttpTest(
 
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
 
-    private data class Stub(
-        val status: Int,
-        val type: String,
-        val body: String,
-        val chunked: Boolean = false,
-        val etag: String? = null,
-    )
-
-    private data class Received(
-        val service: String,
-        val method: String,
-        val path: String,
-        val query: String?,
-        val token: String,
-        val audience: List<String>,
-        val forbiddenHeaders: List<String>,
-        val contentType: String?,
-        val ifMatch: String?,
-        val idempotencyKey: String?,
-        val body: String,
-    )
-
     companion object {
         private const val SUBJECT = "01a22161-fe80-7000-8000-00000000a001"
         private const val OTHER = "01a22161-fe80-7000-8000-00000000a002"
@@ -1153,7 +1171,8 @@ class RelayHttpTest(
         private const val ORIGIN = "https://platform.invalid"
         private const val ECHO_TOKEN = "ECHO_TOKEN"
         private const val ALL_SCOPES =
-            "openid user.profile:read social.relationship:read social.relationship:write content.catalog:read content.catalog:write"
+            "openid user.profile:read social.relationship:read social.relationship:write content.catalog:read content.catalog:write " +
+                "community.space:read community.space:write"
 
         private val received: MutableList<Received> = Collections.synchronizedList(mutableListOf())
 
@@ -1209,6 +1228,7 @@ class RelayHttpTest(
         private val issuerServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
         private val socialServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
         private val contentServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
+        private val communityServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
         private val issuer = "http://127.0.0.1:${issuerServer.address.port}"
         private val keyFile = Files.createTempFile("bff-relay-test", ".jwk")
 
@@ -1228,7 +1248,8 @@ class RelayHttpTest(
             issuerServer.createContext("/token", ::token)
             socialServer.createContext("/") { downstream(it, "social") }
             contentServer.createContext("/") { downstream(it, "content") }
-            listOf(issuerServer, socialServer, contentServer).forEach { it.start() }
+            communityServer.createContext("/") { downstream(it, "community") }
+            listOf(issuerServer, socialServer, contentServer, communityServer).forEach { it.start() }
         }
 
         private fun token(exchange: HttpExchange) {
@@ -1338,24 +1359,6 @@ class RelayHttpTest(
             return jws.serialize()
         }
 
-        private fun form(data: String): Map<String, String> =
-            data.split('&').associate {
-                val (name, value) = it.split('=', limit = 2)
-                name to URLDecoder.decode(value, Charsets.UTF_8)
-            }
-
-        private fun HttpExchange.json(
-            body: String,
-            status: Int = 200,
-            mediaType: String = "application/json",
-            chunked: Boolean = false,
-        ) {
-            val bytes = body.toByteArray()
-            responseHeaders.set("Content-Type", mediaType)
-            sendResponseHeaders(status, if (chunked) 0 else bytes.size.toLong())
-            responseBody.use { it.write(bytes) }
-        }
-
         @JvmStatic
         @DynamicPropertySource
         fun properties(registry: DynamicPropertyRegistry) {
@@ -1366,6 +1369,7 @@ class RelayHttpTest(
                 "bff.user-service-base-url" to { issuer },
                 "bff.social-service-base-url" to { "http://127.0.0.1:${socialServer.address.port}" },
                 "bff.content-service-base-url" to { "http://127.0.0.1:${contentServer.address.port}" },
+                "bff.community-service-base-url" to { "http://127.0.0.1:${communityServer.address.port}" },
                 "bff.signing-jwk" to { keyFile.toString() },
                 "bff.browser-origin" to { ORIGIN },
                 "bff.session-lifetime" to { "8h" },
@@ -1379,9 +1383,63 @@ class RelayHttpTest(
         @JvmStatic
         @AfterAll
         fun stopServers() {
-            listOf(issuerServer, socialServer, contentServer).forEach { it.stop(0) }
+            listOf(issuerServer, socialServer, contentServer, communityServer).forEach { it.stop(0) }
             serverExecutor.shutdownNow()
             Files.deleteIfExists(keyFile)
         }
     }
 }
+
+private data class Stub(
+    val status: Int,
+    val type: String,
+    val body: String,
+    val chunked: Boolean = false,
+    val etag: String? = null,
+)
+
+private data class Received(
+    val service: String,
+    val method: String,
+    val path: String,
+    val query: String?,
+    val token: String,
+    val audience: List<String>,
+    val forbiddenHeaders: List<String>,
+    val contentType: String?,
+    val ifMatch: String?,
+    val idempotencyKey: String?,
+    val body: String,
+)
+
+private fun form(data: String): Map<String, String> =
+    data.split('&').associate {
+        val (name, value) = it.split('=', limit = 2)
+        name to URLDecoder.decode(value, Charsets.UTF_8)
+    }
+
+private fun HttpExchange.json(
+    body: String,
+    status: Int = 200,
+    mediaType: String = "application/json",
+    chunked: Boolean = false,
+) {
+    val bytes = body.toByteArray()
+    responseHeaders.set("Content-Type", mediaType)
+    sendResponseHeaders(status, if (chunked) 0 else bytes.size.toLong())
+    responseBody.use { it.write(bytes) }
+}
+
+private fun ResultActions.expectProblem(
+    statusCode: Int,
+    code: String,
+    path: String,
+): ResultActions =
+    andExpect(status().`is`(statusCode))
+        .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+        .andExpect(jsonPath("$.type").value("urn:team-jegl:problem:${code.lowercase().replace('_', '-')}"))
+        .andExpect(jsonPath("$.status").value(statusCode))
+        .andExpect(jsonPath("$.instance").value(path))
+        .andExpect(jsonPath("$.code").value(code))
+        .andExpect(jsonPath("$.traceId").value(matchesPattern("[0-9a-f]{32}")))
+        .andExpect(header().string("Cache-Control", "no-store"))

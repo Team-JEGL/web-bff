@@ -32,7 +32,7 @@ internal data class RelayCall(
 )
 
 /**
- * Calls social-service and content-service with the session's delegated user token. The token is sent only when its
+ * Calls delegated resource servers with the session's delegated user token. The token is sent only when its
  * `aud` names the route's resource server and its `scope` holds the route's scope. Success bodies must be JSON
  * objects; client and server errors must be contract Problems and are reduced to contract fields; anything else,
  * including responses that echo a session token, becomes 503 without downstream details.
@@ -43,10 +43,14 @@ class RelayDownstream(
     @Value("\${bff.content-service-base-url:}") contentBaseUrl: String,
     policy: BffPolicy,
     private val mapper: ObjectMapper,
+    @Value("\${bff.community-service-base-url:}") communityBaseUrl: String = "",
 ) {
     private val origins: Map<RelayService, URI> =
-        mapOf(RelayService.SOCIAL to socialBaseUrl, RelayService.CONTENT to contentBaseUrl)
-            .filterValues { it.isNotBlank() }
+        mapOf(
+            RelayService.SOCIAL to socialBaseUrl,
+            RelayService.CONTENT to contentBaseUrl,
+            RelayService.COMMUNITY to communityBaseUrl,
+        ).filterValues { it.isNotBlank() }
             .mapValues { (service, value) -> origin(service, value, policy) }
 
     private val client = RestClient.builder().requestFactory(oidcRequestFactory()).build()
@@ -137,8 +141,8 @@ class RelayDownstream(
         val etag = response.headers.getFirst(HttpHeaders.ETAG)?.takeIf { ENTITY_TAG.matches(it) }
         val location =
             response.headers.getFirst(HttpHeaders.LOCATION)?.takeIf {
-                call.route.service == RelayService.CONTENT &&
-                    CONTENT_LOCATION.matches(it)
+                (call.route.service == RelayService.CONTENT && CONTENT_LOCATION.matches(it)) ||
+                    (call.route.path == OPENINGS && OPENING_LOCATION.matches(it))
             }
         if (leaks(secrets, json, etag)) return unavailable()
         return ResponseEntity
@@ -171,6 +175,7 @@ class RelayDownstream(
 
     private companion object {
         val ENTITY_TAG = Regex("^(W/)?\"[\\x21\\x23-\\x7e]{1,128}\"$")
+        val OPENING_LOCATION = Regex("^$OPENINGS/$UUID7_PATTERN$")
         val CONTENT_LOCATION = Regex("^/api/v1/contents/$UUID7_PATTERN$")
 
         fun origin(
