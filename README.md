@@ -24,10 +24,44 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callback`을 등록한다.
 유휴·절대 수명과 운영 URL/스코프는 환경별 값이다. Redis 접근은 BFF로 제한한다.
 
-로그아웃에서는 로컬 세션을 먼저 폐기하고 OP에 refresh token 폐기를 요청한다.
-현재 auth-service의 OIDC 로그아웃 처리는 "id_token_hint"를 요구하며,
-로그아웃 후 이동 URL은 OP에 등록해야 한다.
-토큰을 브라우저에 전달하지 않는 형태의 OP 로그아웃은 auth-service 연동 과제로 남는다.
+## 브라우저 가입 및 이메일 인증
+
+먼저 같은 출처에서 `GET /api/v1/session`을 호출한다. 익명 세션 쿠키와 응답의
+`csrfToken`을 사용해 아래 요청에 `X-CSRF-Token`을 보낸다. 로그인 상태에서는 두 요청을 거부한다.
+브라우저가 보낸 Origin이 설정값과 같아야 한다. Origin이 없으면 `Sec-Fetch-Site: same-origin`이 필요하다.
+
+| 요청 | JSON 본문과 추가 헤더 | 성공 |
+|---|---|---|
+| `POST /api/v1/registrations` | `{"email":"user@example.invalid","password":"…","locale":"ko-KR"}`, `Idempotency-Key`에 소문자 UUID v7 | 202 `{"status":"VERIFICATION_PENDING"}` |
+| `POST /api/v1/email-verifications` | `{"token":"…"}` | 204, 본문 없음 |
+
+두 요청은 쿼리 없이 `application/json`으로 전송한다. 본문 상한은 4096바이트다.
+공통 계약과 Auth 구현의 공통 범위로 이메일은 최대 254자, 비밀번호는 최대 128자(최솟값은 Auth 정책),
+인증 토큰은 16~128자다. BFF는 locale을 검증하고 Auth의 `POST /api/v1/accounts`에는 이메일과
+비밀번호만 전달한다. 현재 Auth는 locale을 저장하지 않는다. 인증 페이지는 메일 링크에서 토큰을 읽자마자
+`history.replaceState`로 URL에서 제거한다. 프록시와 분석 도구에도 쿼리, 인증 헤더와 본문을 기록하지 않는다.
+
+가입 입력을 변경하면 새 키를 사용한다. 같은 익명 세션의 같은 키로 접수된 202는 Redis에 하루 동안
+성공 표시만 남겨 재사용한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 두 경로 합산 세션당 60초에
+유효한 요청 10건을 허용한다. 429는 Retry-After를 따른다. 신규 세션을 반복 생성하는 경우에는 별도
+게이트웨이 제한이 필요하다. 잘못된 입력은 400, CSRF·출처 거부는 403, 의존성 오류는 503이다.
+
+Auth의 `web-bff` 클라이언트에는 서비스 전용 `auth.account:register`가 필요하다.
+사용자용 `BFF_SCOPES`에 넣으면 기동을 거부한다. BFF가 private_key_jwt로 client_credentials를 요청하고
+서명, 발급자, 만료, 대상(auth-service), 클라이언트, 단일 스코프 및 roles 부재를 검사한다.
+
+## 현재 세션 로그아웃
+
+`BFF_SCOPES`와 Auth의 사용자 스코프에 `auth.session:manage`가 필요하다.
+로그인 후 다시 받은 CSRF 헤더로 `POST /api/v1/auth/logout`을 호출한다.
+BFF는 로컬 세션을 먼저 폐기하고 잠금을 푼다. 이어서 검증된 사용자 토큰의 sid로
+`DELETE /api/v1/sessions/{sid}`를 호출해 Auth의 해당 로그인까지 폐기한다.
+Auth가 활성 refresh grant를 조회하므로 RFC 7009 폐기 요청은 그 뒤에 수행한다.
+
+Auth의 204 확인 시 200과 `{"redirectTo":"<BFF_POST_LOGOUT_REDIRECT_URI>"}`를 반환한다.
+공통 초안의 OP 종료 URL은 현재 Auth에서 ID 토큰을 요구하므로 서버에서 종료한 뒤 같은 출처로 직접 복귀한다.
+스코프 누락이나 Auth 종료 미확인 시 로컬 로그아웃 후 503 `BFF_LOGOUT_INCOMPLETE`를 반환한다.
+프론트는 세션을 다시 조회하고 이 경우 인증 서버 종료가 확인되지 않았음을 별도로 표시한다.
 
 ## OIDC Back-Channel Logout
 

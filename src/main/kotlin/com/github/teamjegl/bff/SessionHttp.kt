@@ -117,8 +117,12 @@ class SessionHttp(
                 }
             }
         // Revoke at the IdP outside the session lock so a slow IdP call never blocks other requests.
-        issuerLogout.revoke(client)
-        return LogoutResult(issuerLogout.redirectUri)
+        val redirect = issuerLogout.finish(client, authentication.name)
+        if (redirect == null) {
+            problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "BFF_LOGOUT_INCOMPLETE")
+            return null
+        }
+        return LogoutResult(redirect)
     }
 }
 
