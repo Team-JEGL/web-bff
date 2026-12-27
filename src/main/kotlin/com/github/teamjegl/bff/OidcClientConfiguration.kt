@@ -46,6 +46,7 @@ data class BffPolicy(
         require(postLogoutRedirectUri.toString().startsWith("$browserOrigin/"))
         require(sessionLifetime > Duration.ZERO && idleTimeout > Duration.ZERO && "openid" in scopes)
         require(accessTokenAudience.isNotBlank())
+        require(REGISTER_SCOPE !in scopes)
     }
 }
 

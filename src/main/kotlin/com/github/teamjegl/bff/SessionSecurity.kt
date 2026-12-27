@@ -114,6 +114,8 @@ class SessionSecurity {
                 it
                     .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
                     .permitAll()
+                    .requestMatchers(HttpMethod.POST, REGISTRATIONS, VERIFICATIONS)
+                    .anonymous()
                     .requestMatchers(SESSION_TOKEN_REQUEST)
                     .authenticated()
                     .anyRequest()

@@ -35,6 +35,14 @@ class UserTokens(
             .build()
             .apply { setJwtValidator(JwtValidators.createDefaultWithIssuer(policy.issuer.toString())) }
 
+    internal fun registrationToken(value: String): String {
+        val jwt = decoder.decode(value)
+        require(jwt.subject == "web-bff" && jwt.getClaimAsString("client_id") == "web-bff")
+        require(jwt.audience == listOf("auth-service") && !jwt.hasClaim("roles"))
+        require(jwt.getClaimAsString("scope") == REGISTER_SCOPE && jwt.expiresAt?.isAfter(java.time.Instant.now()) == true)
+        return value
+    }
+
     fun validate(
         token: String,
         subject: String?,
