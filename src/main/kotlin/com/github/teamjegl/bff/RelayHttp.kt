@@ -12,7 +12,7 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 
 /**
- * Cookie-session routes to social-service and content-service ([RELAY_ROUTES]). Session, origin and CSRF checks run in
+ * Cookie-session routes to delegated resource servers ([RELAY_ROUTES]). Session, origin and CSRF checks run in
  * the session security chain before this handler; methods outside the route table are denied there.
  */
 @RestController
@@ -22,6 +22,23 @@ class RelayHttp(
     private val problems: ProblemResponses,
 ) {
     @RequestMapping(
+        OPENINGS,
+        OPENING,
+        MY_SPACES,
+        SPACE,
+        SPACE_STATUS,
+        SPACE_POLICY,
+        SPACE_ROLES,
+        SPACE_MEMBERS,
+        SPACE_MEMBER,
+        JOIN_REQUESTS,
+        JOIN_REQUEST,
+        JOIN_APPROVAL,
+        INVITATIONS,
+        INVITATION,
+        MY_INVITATIONS,
+        MY_INVITATION,
+        ACCEPT_INVITATION,
         FOLLOWING,
         FOLLOWING_USER,
         FOLLOWERS,

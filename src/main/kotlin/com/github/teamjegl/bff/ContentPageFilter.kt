@@ -17,7 +17,11 @@ class ContentPageFilter(
 ) : OncePerRequestFilter() {
     private val slots = Semaphore(limit.also { require(it > 0) { "bff.content-page.max-concurrent must be positive" } })
 
-    override fun shouldNotFilter(request: HttpServletRequest): Boolean = relayRoute(request)?.first?.maxSuccessBytes != CONTENT_PAGE_BYTES
+    override fun shouldNotFilter(request: HttpServletRequest): Boolean =
+        when (relayRoute(request)?.first?.maxSuccessBytes) {
+            CONTENT_PAGE_BYTES, MY_SPACES_PAGE_BYTES -> false
+            else -> true
+        }
 
     override fun doFilterInternal(
         request: HttpServletRequest,

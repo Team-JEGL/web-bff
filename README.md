@@ -18,6 +18,7 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 | `BFF_CLIENT_ID` | OP에 등록된 client ID. 기본값 `web-bff` |
 | `BFF_USER_SERVICE_BASE_URL` | user-service의 HTTP(S) origin. 경로·쿼리 없이 지정 |
 | `BFF_SOCIAL_SERVICE_BASE_URL` | 선택. social-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `social.relationship:read`·`social.relationship:write`가 있어야 기동한다 |
+| `BFF_COMMUNITY_SERVICE_BASE_URL` | 선택. community-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `community.space:read`와 `community.space:write`가 필요하다 |
 | `BFF_CONTENT_SERVICE_BASE_URL` | 선택. content-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `content.catalog:read`·`content.catalog:write`가 있어야 기동한다 |
 
 OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callback`을 등록한다.
@@ -180,17 +181,25 @@ content-service OpenAPI의 `ContentPage`는 최대 100건이다. 한 건의 설�
 날짜·시각과 JSON 키·구분자에 4,096바이트를 잡았다. 페이지 외곽을 포함한 계산식은
 `100 × (32,680 × 6 + 4,096) + 256`이다.
 
+내 공간 목록 `GET /api/v1/me/spaces`의 200 응답은 최대 1,471,200바이트까지 읽는다.
+Community v0.2.0의 `MySpacePage`는 최대 100건이며 공간명 50자, 설명 1,000자, 페이지 커서 512자까지 허용한다.
+한글 1,000자 설명만 100건이어도 UTF-8로 300,000바이트가 된다. 코드 포인트당 UTF-8은 최대 4바이트,
+JSON 제어 문자 이스케이프는 6바이트, 보조 문자를 서로게이트 쌍으로 이스케이프하면 12바이트다.
+건당 UUID 6개, 권한 열거값 최대 15개, 역할·상태, 시각 5개, 버전·인원수, 키와 구분자에 2,048바이트를 잡았다.
+숫자와 시각은 서비스의 64비트 정수 범위와 소수점 이하 최대 9자리의 UTC 시각 직렬화를 가정한다.
+페이지 외곽 256바이트를 더한 계산식은 `100 × ((50 + 1,000) × 12 + 2,048) + 512 × 12 + 256`이다.
+
 다른 중계 성공 및 Problem 본문은 기존 256 KiB 제한을 유지한다. 길이 헤더가 없어도 상한보다
 한 바이트까지만 더 읽고 초과하면 503으로 처리한다.
 
-콘텐츠 검색과 하위 콘텐츠 목록은 BFF 인스턴스마다 동시 처리 한도 4건을 공유한다.
-두 경로를 합쳐 4건을 처리 중이면 추가 요청에 즉시 HTTP 503과 `Retry-After: 1`을 반환한다.
+콘텐츠 검색·하위 콘텐츠 목록·내 공간 목록은 BFF 인스턴스마다 동시 처리 한도 4건을 공유한다.
+세 경로를 합쳐 4건을 처리 중이면 추가 요청에 즉시 HTTP 503과 `Retry-After: 1`을 반환한다.
 클라이언트는 1초 후 재시도할 수 있다. `bff.content-page.max-concurrent`는
 환경 변수 `BFF_CONTENT_PAGE_MAX_CONCURRENT`로 재정의한다.
 
 Tomcat 작업 스레드는 Spring Boot 4.2의 기본값인 최대 200개(`SERVER_TOMCAT_THREADS_MAX`),
 최소 대기 10개(`SERVER_TOMCAT_THREADS_MIN_SPARE`)를 유지한다. 모든 경로가 이 풀을 쓰므로
-큰 페이지를 처리하는 두 경로에만 별도 한도를 둔다. 200건이 동시에 상한까지 읽으면
+큰 페이지를 처리하는 세 경로에 별도 한도를 둔다. 가장 큰 콘텐츠 페이지 200건이 동시에 상한까지 읽으면
 본문만 약 3.73 GiB지만 4건은 `4 × 20,017,856 = 80,071,424`바이트(약 76.4 MiB)다.
 프로필 이미지도 200건이 동시에 5 MiB를 읽으면 약 1,000 MiB이므로 별도 한도 8건을 둔다.
 이미지 본문은 `8 × 5,242,880 = 41,943,040`바이트(40 MiB)이고, 두 한도를 합친 본문은
@@ -213,3 +222,16 @@ java -Xms512m -Xmx1g -jar build/libs/web-bff-0.1.0-SNAPSHOT.jar
 
 `./gradlew build`는 Redis Testcontainers와 모의 OIDC 발급자 통합 테스트,
 ktlint, detekt, Kover 커버리지 검사를 실행한다.
+
+## Community 사용자 API (C2)
+
+ai-team `community-v0.2.0`(4a7724f)과 community-service `contracts/openapi/community-service.openapi.yaml`(7436e10)의
+1차 사용자 작업 23개를 같은 경로로 중계한다. 세션 토큰에 `community-service` audience와
+GET은 `community.space:read`, POST·PATCH·DELETE는 `community.space:write`가 필요하다.
+실제 발급 설정은 별도다. 주소는 경로·쿼리 없는 origin만 허용한다.
+
+- 개설 요청·조회는 `/api/v1/space-openings`와 그 하위 ID 경로를 사용한다. 1차 동기 개설(201)의 상대 Location만 허용한다.
+- `/api/v1/me/spaces`와 `/api/v1/spaces/{spaceId}` 아래의 공간 정보·상태 전환·정책·역할·멤버·가입 신청(`join-requests`)·초대를 지원한다.
+- `/api/v1/me/space-invitations`에서 내 초대를 조회·거절·수락한다.
+- 별도 모집 API는 두 계약에 없다. 관리자·접근 판정·내부 API·2차 하위 공간 및 외부 연동은 중계하지 않는다.
+  공간별 역할과 가입 가능 여부는 community-service가 판정한다.

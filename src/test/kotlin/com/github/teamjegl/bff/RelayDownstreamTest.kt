@@ -42,6 +42,9 @@ class RelayDownstreamTest {
         assertThatThrownBy { downstream(content = "https://content.invalid", scopes = setOf("openid", CATALOG_WRITE)) }
             .hasMessageContaining(CATALOG_READ)
         downstream(social = "https://social.invalid", scopes = setOf("openid", SOCIAL_READ, SOCIAL_WRITE))
+        assertThatThrownBy { downstream(community = "https://community.invalid", scopes = setOf("openid", SPACE_READ)) }
+            .hasMessageContaining(SPACE_WRITE)
+        downstream(community = "https://community.invalid", scopes = setOf("openid", SPACE_READ, SPACE_WRITE))
     }
 
     @Test
@@ -163,7 +166,7 @@ class RelayDownstreamTest {
 
     /** One call per downstream path, keyed by the browser path expected as `instance`. */
     private fun exchangeAll(origin: String): Map<String, ResponseEntity<ByteArray>> {
-        val relay = downstream(social = origin, content = origin)
+        val relay = downstream(social = origin, content = origin, community = origin)
         val profiles = ProfileDownstream(URI.create(origin), JsonMapper.builder().build())
         val profileToken = client("user-service", "user.profile:read")
 
@@ -172,6 +175,7 @@ class RelayDownstreamTest {
             return RelayCall(route, emptyMap(), emptyMap(), emptyMap(), null, route.path)
         }
         return mapOf(
+            MY_SPACES to relay.exchange(call("listMySpaces"), client("community-service", SPACE_READ)),
             BLOCKS to relay.exchange(call("listMyBlocks"), client("social-service", SOCIAL_READ)),
             TAGS to relay.exchange(call("searchTags"), client("content-service", CATALOG_READ)),
             PROFILE_PATH to profiles.exchange(HttpMethod.GET, emptyList(), null, profileToken),
@@ -240,11 +244,57 @@ class RelayDownstreamTest {
         }
     }
 
+    @Test
+    fun `my spaces accepts a full Korean page larger than 256 KiB`() {
+        val page = mySpacePage()
+        assertThat(page.toByteArray().size).isGreaterThan(256 * 1024)
+        val result = communityResponse("/api/v1/me/spaces", page)
+        assertThat(result.statusCode).isEqualTo(HttpStatus.OK)
+        assertThat(result.body).isEqualTo(page.toByteArray())
+    }
+
+    @Test
+    fun `my spaces enforces its own byte limit even without Content-Length`() {
+        val page = mySpacePage()
+        val atLimit = page + " ".repeat(1_471_200 - page.toByteArray().size)
+        for (chunked in listOf(false, true)) {
+            val path = "/api/v1/me/spaces"
+            assertThat(communityResponse(path, atLimit, chunked).statusCode).isEqualTo(HttpStatus.OK)
+            assertBare503(communityResponse(path, "$atLimit ", chunked), path)
+        }
+        val invitations = "/api/v1/me/space-invitations"
+        assertBare503(communityResponse(invitations, page), invitations)
+    }
+
+    private fun communityResponse(
+        path: String,
+        json: String,
+        chunked: Boolean = false,
+    ): ResponseEntity<ByteArray> {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val bytes = json.toByteArray()
+        server.createContext(path) {
+            it.responseHeaders.set("Content-Type", "application/json")
+            it.sendResponseHeaders(200, if (chunked) 0L else bytes.size.toLong())
+            it.responseBody.use { out -> out.write(bytes) }
+        }
+        server.start()
+        try {
+            val route = RELAY_ROUTES.single { it.path == path && it.method == HttpMethod.GET }
+            val call = RelayCall(route, emptyMap(), emptyMap(), emptyMap(), null, path)
+            return downstream(community = "http://127.0.0.1:${server.address.port}")
+                .exchange(call, client("community-service", "community.space:read"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private fun downstream(
         social: String = "",
         content: String = "",
-        scopes: Set<String> = setOf("openid", SOCIAL_READ, SOCIAL_WRITE, CATALOG_READ, CATALOG_WRITE),
-    ) = RelayDownstream(social, content, policy(scopes), JsonMapper.builder().build())
+        community: String = "",
+        scopes: Set<String> = setOf("openid", SOCIAL_READ, SOCIAL_WRITE, CATALOG_READ, CATALOG_WRITE, SPACE_READ, SPACE_WRITE),
+    ) = RelayDownstream(social, content, policy(scopes), JsonMapper.builder().build(), community)
 
     private fun policy(scopes: Set<String>) =
         BffPolicy(
@@ -300,4 +350,22 @@ class RelayDownstreamTest {
                 .tokenUri("https://issuer.invalid/token")
                 .build()
     }
+}
+
+private fun mySpacePage(): String {
+    val owner = "01a22161-fe80-7000-8000-00000000a001"
+    val user = "01a22161-fe80-7000-8000-00000000a002"
+    val parent = "01a22161-fe80-7000-8000-00000000a003"
+    val instant = "2026-12-01T00:00:00Z"
+    val items =
+        (1..100).joinToString(",") {
+            val id = "01a22161-fe80-7000-8000-${it.toString().padStart(12, '0')}"
+            """{"space":{"spaceId":"$id","type":"CREW","parentId":"$parent","rootChannelId":null,""" +
+                """"ownerRef":{"type":"USER","id":"$owner"},"status":"ACTIVE","policyVersion":1,""" +
+                """"name":"${"방".repeat(50)}","description":"${"한".repeat(1000)}","temporary":false,""" +
+                """"scheduledStartAt":null,"scheduledEndAt":null,"memberCount":2,"createdAt":"$instant","updatedAt":"$instant"},""" +
+                """"membership":{"spaceId":"$id","userId":"$user","role":"MEMBER","permissions":["SPACE_VIEW","MEMBER_LIST"],""" +
+                """"joinedVia":"INVITATION","joinedAt":"$instant","membershipVersion":1,"policyVersion":1}}"""
+        }
+    return """{"items":[$items],"nextCursor":null,"hasNext":false}"""
 }
