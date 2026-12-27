@@ -67,6 +67,9 @@ internal const val DEFAULT_RESPONSE_BYTES = 256 * 1024
 // Jackson UTF-8: up to six bytes per code point (escaped control character), plus fixed fields and page envelope.
 internal const val REVIEW_PAGE_BYTES = 100 * (2000 * 6 + 512) + 256
 
+// MySpacePage: escaped surrogate pairs, fixed space/membership fields, cursor and page envelope.
+internal const val MY_SPACES_PAGE_BYTES = 100 * ((50 + 1000) * 12 + 2048) + 512 * 12 + 256
+
 // Description, title and original title, tags, external IDs and attribute values. README details the overhead.
 private const val CONTENT_TEXT_CHARS = 5000 + 2 * 200 + 20 * 50 + 10 * 128 + 50 * 500
 internal const val CONTENT_PAGE_BYTES = 100 * (CONTENT_TEXT_CHARS * 6 + 4096) + 256
@@ -120,7 +123,16 @@ internal val RELAY_ROUTES: List<RelayRoute> =
             requestHeaders = setOf(IDEMPOTENCY_KEY),
         ),
         RelayRoute("getSpaceOpening", HttpMethod.GET, OPENING, RelayService.COMMUNITY, SPACE_READ, OK),
-        RelayRoute("listMySpaces", HttpMethod.GET, MY_SPACES, RelayService.COMMUNITY, SPACE_READ, OK, CURSOR_PAGE + "type"),
+        RelayRoute(
+            "listMySpaces",
+            HttpMethod.GET,
+            MY_SPACES,
+            RelayService.COMMUNITY,
+            SPACE_READ,
+            OK,
+            CURSOR_PAGE + "type",
+            maxSuccessBytes = MY_SPACES_PAGE_BYTES,
+        ),
         RelayRoute("getSpace", HttpMethod.GET, SPACE, RelayService.COMMUNITY, SPACE_READ, OK),
         RelayRoute(
             "updateSpace",

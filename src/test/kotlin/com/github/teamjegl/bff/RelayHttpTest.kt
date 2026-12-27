@@ -105,6 +105,8 @@ class RelayHttpTest(
             assertThat(routes).hasSize(23)
             for (route in routes) {
                 received.clear()
+                val scope = if (route.method == HttpMethod.GET) "community.space:read" else "community.space:write"
+                assertThat(route.scope).describedAs(route.operationId).isEqualTo(scope)
                 val path = route.path.replace(Regex("[{][a-zA-Z]+[}]"), OTHER)
                 val call = session.request(route.method, path).header("Authorization", "Bearer browser")
                 call.header("If-Match", "tag").header("Idempotency-Key", "key")
@@ -125,6 +127,21 @@ class RelayHttpTest(
                     assertThat(sent.body).isEqualTo(if (route.body == null) "" else "{}")
                 }
             }
+        }
+
+        @Test
+        fun `only the relative opening Location passes with a write-only community grant`() {
+            val path = "/api/v1/space-openings"
+            accessScope = "openid user.profile:read community.space:write"
+            val session = login()
+            val call = session.request(HttpMethod.POST, path).contentType("application/json").content("{}")
+            stub = Stub(201, "application/json", "{}", location = "$path/$OTHER")
+            mvc.perform(call).andExpect(status().isCreated).andExpect(header().string("Location", "$path/$OTHER"))
+            stub = Stub(201, "application/json", "{}", location = "https://internal.invalid$path/$OTHER")
+            mvc.perform(call).andExpect(status().isCreated).andExpect(header().doesNotExist("Location"))
+            mvc
+                .perform(session.request(HttpMethod.GET, "/api/v1/me/spaces"))
+                .expectProblem(403, "BFF_FORBIDDEN", "/api/v1/me/spaces")
         }
 
         @Test
@@ -516,6 +533,10 @@ class RelayHttpTest(
                     mvc
                         .perform(second.request(HttpMethod.GET, children))
                         .expectProblem(503, "DEPENDENCY_UNAVAILABLE", children)
+                        .andExpect(header().string("Retry-After", "1"))
+                    mvc
+                        .perform(second.request(HttpMethod.GET, "/api/v1/me/spaces"))
+                        .expectProblem(503, "DEPENDENCY_UNAVAILABLE", "/api/v1/me/spaces")
                         .andExpect(header().string("Retry-After", "1"))
                     assertThat(received).hasSize(1)
                     mvc.perform(second.request(HttpMethod.GET, TAGS)).andExpect(status().isOk)
@@ -1312,7 +1333,7 @@ class RelayHttpTest(
                 return exchange.json("""{"code":"AUTH_UNAUTHENTICATED"}""", 401, "application/problem+json")
             }
             (viewerStub?.invoke(claims["sub"].toString()) ?: stub)?.let {
-                if (it.etag != null) exchange.responseHeaders.set("ETag", it.etag)
+                it.applyHeaders(exchange)
                 return exchange.json(it.body.replace(ECHO_TOKEN, """{"leak":"$bearer"}"""), it.status, it.type, it.chunked)
             }
             exchange.responseHeaders.set("X-Internal", "pod-7")
@@ -1396,7 +1417,13 @@ private data class Stub(
     val body: String,
     val chunked: Boolean = false,
     val etag: String? = null,
-)
+    val location: String? = null,
+) {
+    fun applyHeaders(exchange: HttpExchange) {
+        if (location != null) exchange.responseHeaders.set("Location", location)
+        if (etag != null) exchange.responseHeaders.set("ETag", etag)
+    }
+}
 
 private data class Received(
     val service: String,
