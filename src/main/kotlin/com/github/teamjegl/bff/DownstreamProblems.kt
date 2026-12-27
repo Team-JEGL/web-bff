@@ -1,6 +1,9 @@
 package com.github.teamjegl.bff
 
+import org.springframework.http.MediaType
+import org.springframework.http.client.ClientHttpResponse
 import tools.jackson.databind.JsonNode
+import tools.jackson.databind.ObjectMapper
 import tools.jackson.databind.node.ArrayNode
 import tools.jackson.databind.node.ObjectNode
 
@@ -12,14 +15,59 @@ private val PROBLEM_INSTANCE = Regex("^/[^?#\\s]*$")
 private val TRACE_ID = Regex("^[0-9a-f]{32}$")
 private val ERROR_POINTER = Regex("^(#/(query|header)/[A-Za-z0-9_-]+|(/[^/]*)*)$")
 private val ERROR_CODE = Regex("^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$")
-private val PROBLEM_FIELDS = listOf("type", "title", "status", "instance", "code", "traceId", "detail", "errors")
+
+/** Members the schema requires; none of them is meant to describe the cause. */
+internal val REQUIRED_PROBLEM_FIELDS = listOf("type", "title", "status", "instance", "code", "traceId")
+private val PROBLEM_FIELDS = REQUIRED_PROBLEM_FIELDS + listOf("detail", "errors")
 private val ERROR_FIELDS = setOf("pointer", "code", "detail")
 private const val MAX_TITLE = 200
 private const val MAX_DETAIL = 2000
 private const val MAX_ERROR_DETAIL = 500
 
+/** How a route relays a Problem: browser path, token text that must not appear, read limit and 4xx members kept. */
+internal class ProblemRelay(
+    val instance: String,
+    val secrets: List<String>,
+    val limit: Int,
+    val members: List<String> = PROBLEM_FIELDS,
+)
+
 /**
- * Checks a resource-server client-error body against the contract Problem schema and keeps only contract members,
+ * Reads a downstream 4xx or 5xx body for the browser, or returns null when the caller must answer 503 instead: the
+ * body is not `application/problem+json`, exceeds the limit, fails [contractProblem] or holds a secret.
+ * A 5xx keeps only [REQUIRED_PROBLEM_FIELDS], because `detail` and `errors` could expose internal error text.
+ * Malformed JSON and read failures throw, and every caller maps those to 503 as well.
+ */
+internal fun downstreamProblem(
+    response: ClientHttpResponse,
+    mapper: ObjectMapper,
+    relay: ProblemRelay,
+): ByteArray? {
+    val members = if (response.statusCode.is5xxServerError) REQUIRED_PROBLEM_FIELDS else relay.members
+    val problem =
+        downstreamObject(response, MediaType.APPLICATION_PROBLEM_JSON, mapper, relay.limit)
+            ?.let { contractProblem(it, response.statusCode.value(), relay.instance) }
+            ?.retain(members)
+    return problem
+        ?.let(mapper::writeValueAsString)
+        ?.takeIf { json -> relay.secrets.none(json::contains) }
+        ?.toByteArray()
+}
+
+/** Reads a JSON object of the given media type, or null when the type, size or JSON kind does not match. */
+internal fun downstreamObject(
+    response: ClientHttpResponse,
+    type: MediaType,
+    mapper: ObjectMapper,
+    limit: Int,
+): ObjectNode? {
+    if (response.headers.contentType?.equalsTypeAndSubtype(type) != true || response.headers.contentLength > limit) return null
+    val bytes = response.body.readNBytes(limit + 1)
+    return if (bytes.size > limit) null else mapper.readTree(bytes) as? ObjectNode
+}
+
+/**
+ * Checks a resource-server error body against the contract Problem schema and keeps only contract members,
  * with `instance` replaced by the browser path. Extension members, which the schema leaves open, are dropped.
  * Returns null when any contract member has the wrong type or shape, or when an `errors` item is not exactly a
  * FieldError (`additionalProperties: false`); callers then answer 503 without the body.

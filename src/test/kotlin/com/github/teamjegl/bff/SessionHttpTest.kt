@@ -286,11 +286,12 @@ class SessionHttpTest(
     }
 
     @Test
-    fun `profile GET forwards contract 403 and 404 Problems and requires an ETag on success`() {
+    fun `profile GET forwards contract 403 404 and 5xx Problems and requires an ETag on success`() {
         val callback = attemptLogin().second
         val signedIn = cookie(callback.andReturn().response.getHeader("Set-Cookie"))
         try {
-            for ((status, code) in listOf(403 to "AUTH_INSUFFICIENT_SCOPE", 404 to "USER_PROFILE_NOT_FOUND")) {
+            for (status in listOf(403, 404, 500, 502, 503)) {
+                val code = profileCode(status)
                 profileStatus = status
                 mvc
                     .perform(get(PROFILE_PATH).cookie(signedIn))
@@ -1012,12 +1013,15 @@ class SessionHttpTest(
             exchange.json("""{"userId":"$SUBJECT","nickname":"player","accessToken":"${bearer.substringAfter(' ')}"}""")
         }
 
+        private fun profileCode(status: Int) =
+            mapOf(403 to "AUTH_INSUFFICIENT_SCOPE", 404 to "USER_PROFILE_NOT_FOUND")[status] ?: "INTERNAL_ERROR"
+
         private fun sendProfileStatus(
             exchange: HttpExchange,
             status: Int,
         ) {
             if (status == 200) return exchange.json("""{"userId":"$SUBJECT","nickname":"player"}""")
-            val code = if (status == 403) "AUTH_INSUFFICIENT_SCOPE" else "USER_PROFILE_NOT_FOUND"
+            val code = profileCode(status)
             val type = code.lowercase().replace('_', '-')
             exchange.json(
                 """

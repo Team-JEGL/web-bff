@@ -15,6 +15,13 @@ import java.io.InputStream
 import java.net.InetSocketAddress
 
 private const val PROBLEM = "application/problem+json"
+private val SERVER_ERRORS =
+    listOf(
+        HttpStatus.INTERNAL_SERVER_ERROR,
+        HttpStatus.BAD_GATEWAY,
+        HttpStatus.SERVICE_UNAVAILABLE,
+        HttpStatus.GATEWAY_TIMEOUT,
+    )
 
 class ProfileImageResponseTest {
     private val client = RestClient.builder().requestFactory(oidcRequestFactory()).build()
@@ -84,7 +91,7 @@ class ProfileImageResponseTest {
 
     @Test
     fun `invalid problems, token echoes and other statuses become 503 without details`() {
-        for (status in listOf(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN, HttpStatus.NOT_FOUND)) {
+        for (status in listOf(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN, HttpStatus.NOT_FOUND) + SERVER_ERRORS) {
             assertUnavailable(fetch("secret".toByteArray(), PROBLEM, status))
             assertUnavailable(fetch(problem(status.value(), "AUTH_FORBIDDEN", "x"), "text/html", status))
             assertUnavailable(fetch(problem(status.value() + 1, "AUTH_FORBIDDEN", "x"), PROBLEM, status))
@@ -92,8 +99,23 @@ class ProfileImageResponseTest {
         }
         val echoed = problem(403, "AUTH_FORBIDDEN", "token secret-token leaked")
         assertUnavailable(fetch(echoed, PROBLEM, HttpStatus.FORBIDDEN, secrets = listOf("secret-token")))
-        for (status in listOf(HttpStatus.FOUND, HttpStatus.CONFLICT, HttpStatus.INTERNAL_SERVER_ERROR, HttpStatus.SERVICE_UNAVAILABLE)) {
+        for (status in listOf(HttpStatus.FOUND, HttpStatus.CONFLICT)) {
             assertUnavailable(fetch(problem(status.value(), "INTERNAL_ERROR", "x"), PROBLEM, status))
+        }
+    }
+
+    @Test
+    fun `contract 5xx problems keep only the required members`() {
+        for (status in SERVER_ERRORS) {
+            val result = fetch(problem(status.value(), "STORAGE_FAILED", "SQLException", extra = true), PROBLEM, status)
+            assertThat(result.statusCode).isEqualTo(status)
+            assertThat(result.headers.contentType.toString()).isEqualTo(PROBLEM)
+            val body = mapper.readTree(result.body) as ObjectNode
+            assertThat(body.propertyNames()).containsExactlyInAnyOrder("type", "title", "status", "instance", "code", "traceId")
+            assertThat(body.get("status").asInt()).isEqualTo(status.value())
+            assertThat(body.get("code").asString()).isEqualTo("STORAGE_FAILED")
+            assertThat(body.get("traceId").asString()).isEqualTo("4bf92f3577b34da6a3ce929d0e0e4736")
+            assertThat(body.get("instance").asString()).isEqualTo(IMAGE_PATH)
         }
     }
 

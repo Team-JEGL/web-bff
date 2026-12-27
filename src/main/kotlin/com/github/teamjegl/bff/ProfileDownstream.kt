@@ -101,48 +101,41 @@ class ProfileDownstream(
         requireEtag: Boolean,
     ): ResponseEntity<ByteArray> {
         val status = response.statusCode
-        if (status == HttpStatus.UNAUTHORIZED) return ResponseEntity.status(status).build()
-        val expectedType =
-            when {
-                status == HttpStatus.OK -> MediaType.APPLICATION_JSON
-                status.isError -> MediaType.APPLICATION_PROBLEM_JSON
-                else -> return unavailable()
-            }
-        val source = parseBody(response, expectedType)
-        val needsEtag = requireEtag && status == HttpStatus.OK
-        if (source == null || (needsEtag && response.headers.getFirst(HttpHeaders.ETAG).isNullOrBlank())) {
-            return unavailable()
+        return when {
+            status == HttpStatus.UNAUTHORIZED -> ResponseEntity.status(status).build()
+            status == HttpStatus.OK -> success(response, secrets, requireEtag)
+            status.isError -> problem(response, secrets)
+            else -> unavailable()
         }
-        return sanitizedResponse(response, source, secrets, expectedType)
     }
 
-    private fun parseBody(
+    private fun success(
         response: ClientHttpResponse,
-        type: MediaType,
-    ): ObjectNode? {
-        if (response.headers.contentType?.isCompatibleWith(type) != true) return null
-        val bytes = response.body.readNBytes(MAX_RESPONSE_BYTES + 1)
-        return if (bytes.size > MAX_RESPONSE_BYTES) null else mapper.readTree(bytes) as? ObjectNode
-    }
-
-    private fun sanitizedResponse(
-        response: ClientHttpResponse,
-        source: ObjectNode,
         secrets: List<String>,
-        expectedType: MediaType,
+        requireEtag: Boolean,
     ): ResponseEntity<ByteArray> {
-        val status = response.statusCode
-        val success = status == HttpStatus.OK
-        val body = if (success) profileFields(source) else contractProblem(source, status.value(), PROFILE_PATH) ?: return unavailable()
-        val json = mapper.writeValueAsString(body)
+        val source = downstreamObject(response, MediaType.APPLICATION_JSON, mapper, MAX_RESPONSE_BYTES)
         val etag = response.headers.getFirst(HttpHeaders.ETAG)
+        if (source == null || (requireEtag && etag.isNullOrBlank())) return unavailable()
+        val json = mapper.writeValueAsString(profileFields(source))
         if (secrets.any { secret -> json.contains(secret) || etag?.contains(secret) == true }) return unavailable()
 
         return ResponseEntity
-            .status(status)
-            .contentType(expectedType)
-            .headers { if (success && etag != null) it.set(HttpHeaders.ETAG, etag) }
+            .ok()
+            .contentType(MediaType.APPLICATION_JSON)
+            .headers { if (etag != null) it.set(HttpHeaders.ETAG, etag) }
             .body(json.toByteArray())
+    }
+
+    private fun problem(
+        response: ClientHttpResponse,
+        secrets: List<String>,
+    ): ResponseEntity<ByteArray> {
+        val body = downstreamProblem(response, mapper, ProblemRelay(PROFILE_PATH, secrets, MAX_RESPONSE_BYTES)) ?: return unavailable()
+        return ResponseEntity
+            .status(response.statusCode)
+            .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+            .body(body)
     }
 
     private fun profileFields(source: ObjectNode): ObjectNode =

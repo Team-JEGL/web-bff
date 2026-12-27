@@ -76,7 +76,7 @@ interface ProfileImageHttpTests {
     }
 
     @Test
-    fun `image GET forwards a sanitized downstream 403 and maps downstream 5xx to 503`() {
+    fun `image GET forwards sanitized downstream 403 and 5xx problems`() {
         val status = AtomicInteger(403)
         withImageServer({ exchange -> exchange.error(status.get(), "policy", "AUTH_FORBIDDEN") }) {
             val session = imageLogin()
@@ -94,14 +94,56 @@ interface ProfileImageHttpTests {
                 status.set(failure)
                 mvc
                     .perform(get(IMAGE_PATH).cookie(session))
-                    .andExpect(status().isServiceUnavailable)
+                    .andExpect(status().`is`(failure))
                     .andExpect(content().contentType("application/problem+json"))
-                    .andExpect(jsonPath("$.code").value("DEPENDENCY_UNAVAILABLE"))
-                    .andExpect(jsonPath("$.instance").value(IMAGE_PATH))
+                    .andExpect(jsonPath("$.status").value(failure))
+                    .andExpect(jsonPath("$.code").value("AUTH_FORBIDDEN"))
+                    .andExpect(jsonPath("$.traceId").value("4bf92f3577b34da6a3ce929d0e0e4736"))
                     .andExpect(jsonPath("$.detail").doesNotExist())
+                    .andExpect(jsonPath("$.instance").value(IMAGE_PATH))
+                    .andExpect(jsonPath("$.internal").doesNotExist())
                     .andExpect(header().doesNotExist("X-Reason"))
+                    .andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                    .andExpect(header().string(CROSS_ORIGIN_RESOURCE_POLICY, "same-origin"))
             }
         }
+    }
+
+    @Test
+    fun `image GET answers 503 without details for malformed 5xx and dropped connections`() {
+        val faults =
+            listOf<(HttpExchange) -> Unit>(
+                { it.plain(500, "text/html", "<html>private</html>") },
+                { it.plain(502, "application/problem+json", """{"title":"private","status":502}""") },
+                { it.plain(503, "application/problem+json", "private") },
+                { it.close() },
+            )
+        for (fault in faults) {
+            withImageServer(fault) {
+                val body =
+                    mvc
+                        .perform(get(IMAGE_PATH).cookie(imageLogin()))
+                        .andExpect(status().isServiceUnavailable)
+                        .andExpect(content().contentType("application/problem+json"))
+                        .andExpect(jsonPath("$.code").value("DEPENDENCY_UNAVAILABLE"))
+                        .andExpect(jsonPath("$.instance").value(IMAGE_PATH))
+                        .andExpect(jsonPath("$.detail").doesNotExist())
+                        .andReturn()
+                        .response.contentAsString
+                assertThat(body).doesNotContain("private")
+            }
+        }
+    }
+
+    private fun HttpExchange.plain(
+        status: Int,
+        type: String,
+        body: String,
+    ) {
+        responseHeaders.set("Content-Type", type)
+        sendResponseHeaders(status, 0)
+        responseBody.use { it.write(body.toByteArray()) }
     }
 
     @Test
