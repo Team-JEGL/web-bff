@@ -153,6 +153,9 @@ class AtomicRedisSessionRepository(
                     pos = sep + vlen + 1
                     redis.call('HSET', key, k, v)
                 end
+                if expireAt > 0 then
+                    redis.call('PEXPIREAT', key, expireAt)
+                end
                 pos = 1
                 local dlen = #delsBuf
                 while pos <= dlen do
@@ -162,17 +165,18 @@ class AtomicRedisSessionRepository(
                     pos = sep + klen + 1
                     redis.call('HDEL', key, k)
                 end
-                if expireAt > 0 then
-                    redis.call('PEXPIREAT', key, expireAt)
-                end
             end
             """
 
+        // Redis keeps earlier writes when a script fails. A new hash has no TTL to fall back on, so probe PEXPIREAT
+        // before the first HSET (a no-op on a missing key): a rejected expiration then fails without storing anything.
         val SAVE_NEW_SCRIPT: ByteArray =
             (
                 APPLY_DELTA_LUA +
                     """
-                    applyDelta(KEYS[1], tonumber(ARGV[1]), ARGV[2], ARGV[3])
+                    local expireAt = tonumber(ARGV[1])
+                    if expireAt > 0 then redis.call('PEXPIREAT', KEYS[1], expireAt) end
+                    applyDelta(KEYS[1], expireAt, ARGV[2], ARGV[3])
                     return 1
                     """
             ).trimIndent().toByteArray(Charsets.UTF_8)
