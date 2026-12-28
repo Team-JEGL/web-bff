@@ -42,17 +42,38 @@ data class RegistrationLimitPolicy(
 )
 
 /**
- * Checks every counter and only then increments them, so a request refused by one limit never uses up another, in particular the
- * total. Returns the 1-based index of the exhausted counter, or 0.
+ * Reads and validates every counter, then checks every limit, and only then increments, so a refused request never uses up another
+ * limit, in particular the total. A new counter gets its value and expiry in one command. A counter found without an expiry keeps
+ * its value for one more window. A value this script cannot have written is refused and, if it has no expiry, given one window to
+ * live, so it neither lifts the limit nor blocks forever. Returns the 1-based index of the exhausted counter, its negative for an
+ * invalid one, or 0.
  */
 private val takeAll =
     DefaultRedisScript(
         """
+        local counts={}
+        local invalid=0
         for i=1,#KEYS do
-          if tonumber(redis.call('GET',KEYS[i]) or '0')>=tonumber(ARGV[2*i-1]) then return i end
+          local type=redis.call('TYPE',KEYS[i]).ok
+          if type~='none' then
+            local value=type=='string' and redis.call('GET',KEYS[i]) or ''
+            if #value<=15 and string.find(value,'^[1-9]%d*$') then
+              counts[i]=tonumber(value)
+            else
+              if invalid==0 then invalid=i end
+              if redis.call('PTTL',KEYS[i])==-1 then redis.call('PEXPIRE',KEYS[i],ARGV[2*i]) end
+            end
+          end
+        end
+        if invalid>0 then return -invalid end
+        for i=1,#KEYS do
+          if counts[i] and redis.call('PTTL',KEYS[i])==-1 then redis.call('PEXPIRE',KEYS[i],ARGV[2*i]) end
         end
         for i=1,#KEYS do
-          if redis.call('INCR',KEYS[i])==1 then redis.call('PEXPIRE',KEYS[i],ARGV[2*i]) end
+          if counts[i] and counts[i]>=tonumber(ARGV[2*i-1]) then return i end
+        end
+        for i=1,#KEYS do
+          if counts[i] then redis.call('INCR',KEYS[i]) else redis.call('SET',KEYS[i],1,'PX',ARGV[2*i]) end
         end
         return 0
         """.trimIndent(),
@@ -137,6 +158,11 @@ internal class RegistrationLimits(
                 )
             }
         val exhausted = redis.execute(takeAll, counters.map(::key), *arguments.toTypedArray()).toInt()
+        if (exhausted < 0) {
+            // The caller answers 503, as for any other Redis failure.
+            log.warn("code=RATE_LIMIT_COUNTER_INVALID limit={}", counters[-exhausted - 1].scope)
+            error("invalid rate limit counter")
+        }
         if (exhausted > 0) log.info("code=RATE_LIMITED limit={}", counters[exhausted - 1].scope)
         return exhausted == 0
     }

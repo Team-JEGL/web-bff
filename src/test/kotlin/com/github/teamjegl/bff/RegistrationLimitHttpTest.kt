@@ -9,6 +9,8 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.system.CapturedOutput
@@ -27,6 +29,7 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val PROXY = "10.0.0.7"
@@ -108,6 +111,10 @@ abstract class RegistrationLimitFixture {
         assertThat(response.contentType).startsWith("application/problem+json")
         assertThat(response.contentAsString).contains("DEPENDENCY_UNAVAILABLE")
     }
+
+    protected fun counter(scope: String) = redis.keys("bff:{registration-limit}:$scope:*").single()
+
+    protected fun millisLeft(key: String) = redis.getExpire(key, TimeUnit.MILLISECONDS)
 
     companion object {
         internal val mails = AtomicInteger()
@@ -320,6 +327,97 @@ class RegistrationLimitHttpTest : RegistrationLimitFixture() {
         assertThat(mails.get()).isZero()
         assertThat(browser.register("user@example.invalid").status).isEqualTo(202)
     }
+
+    @Test
+    fun `a new counter never exists without an expiry`() {
+        val browser = Browser()
+        redisCli("ACL", "SETUSER", "default", "-pexpire")
+        try {
+            assertThat(browser.register("user@example.invalid").status).isEqualTo(202)
+            assertThat(browser.verify().status).isEqualTo(204)
+        } finally {
+            redisCli("ACL", "SETUSER", "default", "+pexpire")
+        }
+        val counters = redis.keys("bff:{registration-limit}:*")
+        assertThat(counters).hasSize(6)
+        assertThat(counters).allMatch { millisLeft(it) > 0 }
+    }
+
+    @Test
+    fun `every counter without an expiry gets one and keeps its count`() {
+        val browser = Browser()
+        assertThat(browser.register("user@example.invalid").status).isEqualTo(202)
+        assertThat(browser.verify().status).isEqualTo(204)
+        val counters = redis.keys("bff:{registration-limit}:*")
+        assertThat(counters).hasSize(6)
+        counters.forEach { redis.persist(it) }
+        // A new idempotency key would be a new registration; dropping the replay marker has the same effect.
+        redis.keys("bff:registration:*").forEach { redis.delete(it) }
+
+        assertThat(browser.register("user@example.invalid").status).isEqualTo(202)
+        assertThat(browser.verify().status).isEqualTo(204)
+        assertThat(counters).allMatch { redis.opsForValue().get(it) == "2" }
+        assertThat(counters).allMatch { millisLeft(it) > 0 }
+        assertThat(millisLeft(counter("registration:email"))).isBetween(3_500_000, 3_600_000)
+        assertThat(millisLeft(counter("registration:session"))).isBetween(50_000, 60_000)
+    }
+
+    @Test
+    fun `concurrent requests keep the limit while a counter without an expiry is repaired`() {
+        repeat(2) { assertThat(register("race@example.invalid", "192.0.2.$it").status).isEqualTo(202) }
+        val email = counter("registration:email")
+        redis.persist(email)
+        val browsers = List(24) { Browser() }
+        val statuses =
+            Executors.newFixedThreadPool(12).use { pool ->
+                pool
+                    .invokeAll(
+                        browsers.mapIndexed { i, browser ->
+                            Callable { browser.register("race@example.invalid", "203.0.113.$i").status }
+                        },
+                    ).map { it.get() }
+            }
+        assertThat(statuses.count { it == 202 }).isEqualTo(3)
+        assertThat(statuses.count { it == 429 }).isEqualTo(21)
+        assertThat(mails.get()).isEqualTo(5)
+        assertThat(redis.opsForValue().get(email)).isEqualTo("5")
+        assertThat(millisLeft(email)).isPositive()
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        "registration:email, 1.5",
+        "registration:email, 01",
+        "registration:email, -1",
+        "registration:email, many",
+        "registration:email, 9223372036854775807",
+        "registration:total, 1.5",
+        "registration:total, 01",
+        "registration:total, -1",
+        "registration:total, many",
+        "registration:total, 9223372036854775807",
+    )
+    fun `an invalid second or third counter leaves the others unchanged`(
+        scope: String,
+        value: String,
+    ) {
+        assertThat(register("user@example.invalid").status).isEqualTo(202)
+        val invalid = counter(scope)
+        redis.opsForValue().set(invalid, value)
+        val others = listOf("source", "email", "total").map { counter("registration:$it") } - invalid
+        // Repair waits too, so a refused request changes no valid counter at all.
+        others.forEach { redis.persist(it) }
+
+        assertUnavailable(register("user@example.invalid"))
+        assertThat(others).allMatch { redis.opsForValue().get(it) == "1" && millisLeft(it) == -1L }
+        assertThat(redis.opsForValue().get(invalid)).isEqualTo(value)
+        assertThat(millisLeft(invalid)).isBetween(3_500_000, 3_600_000)
+        assertThat(mails.get()).isEqualTo(1)
+    }
+
+    private fun redisCli(vararg command: String) {
+        assertThat(container.execInContainer("redis-cli", *command).stdout.trim()).isEqualTo("OK")
+    }
 }
 
 @SpringBootTest(
@@ -343,6 +441,38 @@ class RegistrationLimitWithoutProxyHttpTest : RegistrationLimitFixture() {
         assertLimited(register("user@example.invalid"))
         Thread.sleep(1500)
         assertLimited(register("user@example.invalid"))
+        Thread.sleep(1800)
+        assertThat(register("user@example.invalid").status).isEqualTo(202)
+        assertLimited(register("user@example.invalid"))
+    }
+
+    @Test
+    fun `an exhausted counter without an expiry keeps refusing for one window only`() {
+        assertThat(register("user@example.invalid").status).isEqualTo(202)
+        val email = counter("registration:email")
+        redis.persist(email)
+
+        assertLimited(register("user@example.invalid"))
+        assertThat(redis.opsForValue().get(email)).isEqualTo("1")
+        assertThat(millisLeft(email)).isBetween(1, 3000)
+        Thread.sleep(1500)
+        assertLimited(register("user@example.invalid"))
+        Thread.sleep(1800)
+        assertThat(register("user@example.invalid").status).isEqualTo(202)
+        assertLimited(register("user@example.invalid"))
+    }
+
+    @Test
+    fun `an invalid counter without an expiry refuses for one window only`() {
+        assertThat(register("user@example.invalid").status).isEqualTo(202)
+        val email = counter("registration:email")
+        redis.delete(email)
+        redis.opsForList().rightPush(email, "not a counter")
+
+        assertUnavailable(register("user@example.invalid"))
+        assertThat(millisLeft(email)).isBetween(1, 3000)
+        Thread.sleep(1500)
+        assertUnavailable(register("user@example.invalid"))
         Thread.sleep(1800)
         assertThat(register("user@example.invalid").status).isEqualTo(202)
         assertLimited(register("user@example.invalid"))
