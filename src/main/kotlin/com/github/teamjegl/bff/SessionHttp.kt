@@ -133,29 +133,22 @@ class SessionHttp(
     }
 }
 
-private const val EXACT_RANGE = 3
-
-/** RFC 9110 12.5.1: the most specific range that covers `application/json` decides, and `q=0` there means not acceptable. */
+/** RFC 9110 12.5.1: the most specific range that matches the response decides, and `q=0` there means not acceptable. */
 internal fun acceptsJson(accept: List<String>): Boolean {
     val ranges = MediaType.parseMediaTypes(accept)
-    val decisive =
-        ranges
-            .filter { it.includes(MediaType.APPLICATION_JSON) }
-            .groupBy {
-                when {
-                    it.isWildcardType -> 1
-
-                    it.isWildcardSubtype -> 2
-
-                    // The response has no such parameter, so this range counts only when no other one matches.
-                    it.parameters.keys.any { name -> name.lowercase() !in setOf("q", "charset") } -> 0
-
-                    else -> EXACT_RANGE
-                }
-            }.maxByOrNull { it.key }
-            ?.value
-    return ranges.isEmpty() || decisive.orEmpty().any { it.qualityValue > 0 }
+    val matching = ranges.filter { it.includes(MediaType.APPLICATION_JSON) && it.hasOnlyResponseParameters() }
+    val fewestWildcards = matching.minOfOrNull { it.wildcards() }
+    return ranges.isEmpty() || matching.any { it.wildcards() == fewestWildcards && it.qualityValue > 0 }
 }
+
+/**
+ * The response has no media type parameters. `charset=UTF-8` still matches: JSON is always UTF-8 (RFC 8259 8.1) and common
+ * clients send it. Another charset or any other parameter asks for a representation this endpoint does not have.
+ */
+private fun MediaType.hasOnlyResponseParameters(): Boolean =
+    parameters.keys.all { it.equals("q", true) || (it.equals("charset", true) && charset == Charsets.UTF_8) }
+
+private fun MediaType.wildcards(): Int = listOf(isWildcardType, isWildcardSubtype).count { it }
 
 private const val MAX_RETURN_TO_LENGTH = 512
 

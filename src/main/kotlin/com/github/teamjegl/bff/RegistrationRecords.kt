@@ -9,6 +9,9 @@ import java.time.Duration
 import java.util.UUID
 
 private const val FORMAT = "v1"
+private const val PENDING = "pending"
+private const val ACCEPTED = "accepted"
+private val RECORD = Regex("$FORMAT:($PENDING|$ACCEPTED):([0-9a-f]{16}):([0-9a-f]{64}):[0-9a-f-]{36}")
 private val PENDING_TTL = Duration.ofSeconds(30)
 private val ACCEPTED_TTL = Duration.ofDays(1)
 
@@ -70,8 +73,8 @@ internal class RegistrationRecords(
         val claim =
             RegistrationClaim.Owned(
                 key,
-                "$FORMAT:pending:${limits.fingerprintKeyId}:$fingerprint:$owner",
-                "$FORMAT:accepted:${limits.fingerprintKeyId}:$fingerprint:$owner",
+                "$FORMAT:$PENDING:${limits.fingerprintKeyId}:$fingerprint:$owner",
+                "$FORMAT:$ACCEPTED:${limits.fingerprintKeyId}:$fingerprint:$owner",
             )
         if (redis.opsForValue().setIfAbsent(key, claim.pending, PENDING_TTL) == true) return claim
         return RegistrationClaim.Known(known(redis.opsForValue().get(key), fingerprint))
@@ -91,20 +94,18 @@ internal class RegistrationRecords(
     ): AccountResult {
         // The first request released the key in the meantime.
         if (stored == null) return AccountResult.LIMITED
-        val parts = stored.split(':')
-        if (parts.size != PARTS || parts[0] != FORMAT || parts[2] != limits.fingerprintKeyId) {
-            // Neither a replay nor a mismatch can be claimed, and auth-service cannot decide it either.
-            log.warn("code=REGISTRATION_RECORD_NOT_COMPARABLE")
-            return AccountResult.UNAVAILABLE
-        }
+        val (state, keyId, recorded) = RECORD.matchEntire(stored)?.destructured ?: return notComparable()
         return when {
-            parts[3] != fingerprint -> AccountResult.MISMATCH
-            parts[1] == "accepted" -> AccountResult.ACCEPTED
+            keyId != limits.fingerprintKeyId -> notComparable()
+            recorded != fingerprint -> AccountResult.MISMATCH
+            state == ACCEPTED -> AccountResult.ACCEPTED
             else -> AccountResult.LIMITED
         }
     }
 
-    private companion object {
-        const val PARTS = 5
+    // Also covers damaged records. Neither a replay nor a mismatch can be claimed, and auth-service cannot decide it either.
+    private fun notComparable(): AccountResult {
+        log.warn("code=REGISTRATION_RECORD_NOT_COMPARABLE")
+        return AccountResult.UNAVAILABLE
     }
 }

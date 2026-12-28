@@ -5,6 +5,7 @@ import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import jakarta.servlet.DispatcherType
 import jakarta.servlet.Filter
 import jakarta.servlet.http.HttpServletRequest
 import org.assertj.core.api.Assertions.assertThat
@@ -133,6 +134,9 @@ class ErrorContractHttpTest(
                 "*/*;q=1, application/json;q=0.0",
                 "application/*;q=0, */*",
                 "*/*;q=0",
+                "application/json;profile=v2",
+                "application/*;profile=v2, */*;q=0",
+                "application/json;charset=ISO-8859-1",
             )
         for (accept in refused) {
             assertProblem(browser.send("POST", LOGOUT_PATH, "Accept" to accept), 406, "NOT_ACCEPTABLE", LOGOUT_PATH)
@@ -155,7 +159,10 @@ class ErrorContractHttpTest(
                 null,
                 "*/*",
                 "application/*",
+                "application/json",
                 "application/json;charset=UTF-8",
+                "application/json; charset=\"utf-8\"",
+                "application/json;profile=v2;q=0, */*",
                 "*/*;q=0, application/json;q=0.1",
                 "text/html, */*;q=0.1",
             )
@@ -196,6 +203,13 @@ class ErrorContractHttpTest(
         val response = browser.send("GET", "/api/v1//session")
         assertProblem(response, 400, "VALIDATION_FAILED", "/api/v1//session")
         assertLogged(output, "ERROR_DISPATCH_FAILED", response)
+    }
+
+    @Test
+    fun `failure inside an async dispatch answers 500 without the exception message`(output: CapturedOutput) {
+        val response = anonymous().send("GET", SESSION_PATH, PROBE to "async-failure")
+        assertProblem(response, 500, "INTERNAL_ERROR", SESSION_PATH)
+        assertLogged(output, "UNHANDLED_FAILURE", response)
     }
 
     @Test
@@ -288,7 +302,11 @@ class ErrorContractHttpTest(
         val calls = accountCallsSeen.get()
         val otherKey = current.toMutableList().apply { set(2, "0".repeat(16)) }.joinToString(":")
         val otherVersion = "v0:" + current.drop(1).joinToString(":")
-        for (stored in listOf("accepted", "pending", "accepted:${current[3]}", otherKey, otherVersion)) {
+        val otherState = current.toMutableList().apply { set(1, "unknown") }.joinToString(":")
+        val brokenFingerprint = current.toMutableList().apply { set(3, "0".repeat(63)) }.joinToString(":")
+        val brokenOwner = current.dropLast(1).joinToString(":") + ":"
+        val damaged = listOf(otherState, brokenFingerprint, brokenOwner)
+        for (stored in listOf("accepted", "pending", "accepted:${current[3]}", otherKey, otherVersion) + damaged) {
             redisClient.opsForValue().set(key, stored)
             assertProblem(browser.register(SIGNUP), 503, "DEPENDENCY_UNAVAILABLE", REGISTRATIONS)
             assertThat(record()).isEqualTo(stored)
@@ -561,23 +579,29 @@ class ErrorContractHttpTest(
                     when ((request as HttpServletRequest).getHeader(PROBE)) {
                         "forward" -> request.getRequestDispatcher("/error").forward(request, response)
                         "async" -> request.startAsync().dispatch("/error")
+                        "async-failure" -> request.startAsync().dispatch(SESSION_PATH)
                         else -> chain.doFilter(request, response)
                     }
                 },
             ).apply { order = Ordered.HIGHEST_PRECEDENCE }
 
         @Bean
-        fun committedProbe() =
+        fun failureProbe() =
             FilterRegistrationBean(
                 Filter { request, response, chain ->
-                    if ((request as HttpServletRequest).getHeader(PROBE) == "committed") {
+                    val probe = (request as HttpServletRequest).getHeader(PROBE)
+                    if (probe == "async-failure") error(SENSITIVE)
+                    if (probe == "committed") {
                         response.writer.write("partial")
                         response.flushBuffer()
                         error(SENSITIVE)
                     }
                     chain.doFilter(request, response)
                 },
-            ).apply { order = SessionRepositoryFilter.DEFAULT_ORDER }
+            ).apply {
+                order = SessionRepositoryFilter.DEFAULT_ORDER
+                setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ASYNC)
+            }
     }
 
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
