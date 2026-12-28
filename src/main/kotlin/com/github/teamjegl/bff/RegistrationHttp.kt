@@ -3,7 +3,6 @@ package com.github.teamjegl.bff
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.data.redis.core.StringRedisTemplate
-import org.springframework.data.redis.core.script.DefaultRedisScript
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.web.bind.annotation.PostMapping
@@ -16,19 +15,14 @@ import java.time.Duration
 internal const val REGISTRATIONS = "/api/v1/registrations"
 internal const val VERIFICATIONS = "/api/v1/email-verifications"
 private const val BODY_LIMIT = 4096
-private const val REQUESTS_PER_MINUTE = 10
 private val uuidKey = Regex(UUID7_PATTERN)
 private val localePattern = Regex("[a-z]{2,3}(-[A-Z]{2})?")
-private val counter =
-    DefaultRedisScript(
-        "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],60) end; return n",
-        Long::class.javaObjectType,
-    )
 
 @RestController
 internal class RegistrationHttp(
     private val client: RegistrationClient,
     private val redis: StringRedisTemplate,
+    private val limits: RegistrationLimits,
     private val problems: ProblemResponses,
     private val mapper: ObjectMapper,
 ) {
@@ -100,25 +94,28 @@ internal class RegistrationHttp(
     ): AccountResult =
         try {
             val session = requireNotNull(request.getSession(false)).id
-            val count = redis.execute(counter, listOf("bff:registration:limit:$session"))
-            if (count > REQUESTS_PER_MINUTE) AccountResult.LIMITED else dispatch(body, key, session)
+            val operation = if (key == null) "verification" else "registration"
+            if (limits.allowSession(operation, session)) dispatch(request, body, key, session) else AccountResult.LIMITED
         } catch (_: Exception) {
             // Never log upstream bodies, validation exceptions, credentials or assertions.
             AccountResult.UNAVAILABLE
         }
 
     private fun dispatch(
+        request: HttpServletRequest,
         body: ByteArray,
         key: String?,
         session: String,
     ): AccountResult {
-        if (key == null) return client.send(body, null)
+        if (key == null) return if (limits.allowVerification(request)) client.send(body, null) else AccountResult.LIMITED
         val cache = "bff:registration:$session:$key"
         val values = redis.opsForValue()
         if (values.setIfAbsent(cache, "pending", Duration.ofSeconds(30)) != true) {
             return if (values.get(cache) == "accepted") AccountResult.ACCEPTED else AccountResult.LIMITED
         }
-        val result = client.send(body, key)
+        // A replay answered above sends no mail, so only requests that reach auth-service count here.
+        val email = mapper.readTree(body).path("email").asString()
+        val result = if (limits.allowRegistration(request, email)) client.send(body, key) else AccountResult.LIMITED
         if (result == AccountResult.ACCEPTED) values.set(cache, "accepted", Duration.ofDays(1)) else redis.delete(cache)
         return result
     }

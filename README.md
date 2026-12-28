@@ -19,6 +19,7 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 | `BFF_USER_SERVICE_BASE_URL` | user-service의 HTTP(S) origin. 경로·쿼리 없이 지정 |
 | `BFF_SOCIAL_SERVICE_BASE_URL` | 선택. social-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `social.relationship:read`·`social.relationship:write`가 있어야 기동한다 |
 | `BFF_COMMUNITY_SERVICE_BASE_URL` | 선택. community-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `community.space:read`와 `community.space:write`가 필요하다 |
+| `BFF_TRUSTED_PROXIES` | 선택. BFF에 직접 연결하는 프록시의 IP·CIDR 목록(쉼표 구분). 프록시 뒤에 배포하면 지정한다. [요청 제한](#가입이메일-인증-요청-제한) 참고 |
 | `BFF_CONTENT_SERVICE_BASE_URL` | 선택. content-service의 HTTP(S) origin. 지정하면 `BFF_SCOPES`에 `content.catalog:read`·`content.catalog:write`가 있어야 기동한다 |
 
 OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callback`을 등록한다.
@@ -42,9 +43,52 @@ OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callbac
 `history.replaceState`로 URL에서 제거한다. 프록시와 분석 도구에도 쿼리, 인증 헤더와 본문을 기록하지 않는다.
 
 가입 입력을 변경하면 새 키를 사용한다. 같은 익명 세션의 같은 키로 접수된 202는 Redis에 하루 동안
-성공 표시만 남겨 재사용한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 두 경로 합산 세션당 60초에
-유효한 요청 10건을 허용한다. 429는 Retry-After를 따른다. 신규 세션을 반복 생성하는 경우에는 별도
-게이트웨이 제한이 필요하다. 잘못된 입력은 400, CSRF·출처 거부는 403, 의존성 오류는 503이다.
+성공 표시만 남겨 재사용한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 429는 `Retry-After`를 따른다.
+잘못된 입력은 400, CSRF·출처 거부는 403, 의존성 오류는 503이다.
+
+### 가입·이메일 인증 요청 제한
+
+아래 제한을 모두 적용한다. 가입과 이메일 인증은 카운터를 따로 써서 서로 막지 않는다. 재발송 API는 없으며,
+같은 이메일로 다시 가입을 요청하면 가입 제한에 포함된다.
+
+| 제한 | 환경 변수(`_LIMIT` 횟수, `_WINDOW` 시간) | 기본값 | 근거 |
+|---|---|---|---|
+| 세션별. 가입과 인증에 각각 적용 | `BFF_REGISTRATION_SESSION_LIMIT`, `BFF_REGISTRATION_SESSION_WINDOW` | 10회/1분 | 기존 값 유지 |
+| 가입, 이메일 주소별 | `BFF_REGISTRATION_EMAIL_LIMIT`, `BFF_REGISTRATION_EMAIL_WINDOW` | 5회/1시간 | 오타 수정과 재시도는 허용하고 한 주소에 메일이 몰리는 것을 막는다 |
+| 가입, 접속 출처별 | `BFF_REGISTRATION_SOURCE_LIMIT`, `BFF_REGISTRATION_SOURCE_WINDOW` | 30회/1시간 | 회사·학교·통신사 NAT의 여러 사용자를 고려하되 전체 상한의 10%로 제한한다 |
+| 가입 메일 발송 전체 | `BFF_REGISTRATION_TOTAL_LIMIT`, `BFF_REGISTRATION_TOTAL_WINDOW` | 300회/1시간 | 하루 최대 7,200건. 실측값이 아닌 시작값이므로 메일 발송 한도와 예상 가입량에 맞춰 조정한다 |
+| 인증, 접속 출처별 | `BFF_VERIFICATION_SOURCE_LIMIT`, `BFF_VERIFICATION_SOURCE_WINDOW` | 60회/10분 | 메일을 보내지 않으므로 가입보다 넉넉하게 두고 Auth 부하만 제한한다 |
+
+횟수는 1~1,000,000, 시간은 1초~1일이다. 단위 없는 시간은 초로 읽는다. 범위를 벗어나거나 형식이 틀리면 기동하지 않는다.
+
+- 이메일은 Auth와 같이 앞뒤 공백을 제거하고 소문자로 바꿔 센다. 이메일과 접속 출처는 `BFF_SIGNING_JWK`에서 파생한 키로
+  HMAC-SHA-256을 계산해 Redis 키로만 쓰고, 원문은 저장하거나 로그에 남기지 않는다. 모든 인스턴스가 같은 JWK를 써야
+  카운터를 공유한다. JWK를 교체하면 카운터가 새로 시작된다.
+- 가입의 출처·이메일·전체 카운터는 Redis Lua 스크립트 하나로 확인하고 올린다. 하나라도 한도에 닿으면 셋 다 올리지 않으므로
+  거부된 요청은 전체 상한을 소모하지 않는다. Auth로 보내지 않는 멱등 재사용 응답도 이 세 카운터에 포함하지 않는다.
+- 전체 상한은 실제 발송 수가 아니라 Auth로 보내는 가입 요청 수를 센다. Auth가 실패하거나 메일을 보내지 않은 요청도 포함한다.
+- 시간 창은 첫 요청부터 고정된다. 거부된 요청이 창을 늘리지 않는다. 창 경계에서는 짧은 시간에 한도의 두 배까지 통과할 수 있다.
+- 어느 제한이든 429 `RATE_LIMITED`와 `Retry-After: 60`으로 응답이 같다. Auth의 결과와 무관하게 요청 수만 세므로 계정 존재 여부를
+  드러내지 않는다. `Retry-After`는 고정값이라 1시간 창에서는 60초 뒤에도 429일 수 있다. 어떤 제한인지는 서버 로그의 `limit=`에만 남는다.
+- Redis 오류로 셀 수 없으면 Auth를 호출하지 않고 503 `DEPENDENCY_UNAVAILABLE`로 거부한다.
+- 새 카운터는 값과 만료를 한 명령으로 만든다. 만료가 없는 카운터를 발견하면 값은 유지하고 설정된 시간 창만큼 만료를 건다.
+- 올리기 전에 모든 카운터의 형식과 값을 검사한다. 잘못된 값이 있으면 어떤 카운터도 올리지 않고 위와 같은 503으로 거부한다.
+  잘못된 값에 만료가 없으면 시간 창만큼 만료를 걸어, 그 뒤에는 새로 센다.
+- Redis 스크립트는 롤백되지 않는다. 검사를 통과한 뒤 쓰기 도중 Redis가 실패하면 일부 카운터만 올라갈 수 있다. 이때 요청은 거부되고,
+  올라간 값은 해당 시간 창이 끝나면 사라진다.
+
+접속 출처는 BFF에 직접 연결한 주소다. IPv6는 /64 단위로 묶고, IPv4가 매핑된 IPv6 주소는 IPv4로 센다.
+`BFF_TRUSTED_PROXIES`에 쉼표로 구분한 IP나 CIDR을 지정하면, 그 주소에서 온 요청만 `X-Forwarded-For`의 **맨 끝** 주소를 출처로 쓴다.
+맨 끝 값이 없거나 IP 주소가 아니면(포트가 붙은 값 포함) 앞의 값을 보지 않고 프록시 주소로 센다. 앞의 값은 클라이언트가 보낸 것일 수 있다.
+호스트 이름, `/0`, 호스트 비트가 남은 CIDR(예: `10.0.0.1/8`)은 기동을 거부한다.
+
+- 신뢰 프록시에는 BFF에 직접 연결하는 프록시의 주소만 최소 범위로 지정한다. 그 프록시는 클라이언트 주소를 `X-Forwarded-For`에
+  덮어쓰거나 맨 끝에 붙여야 한다. 앞단이 여러 단계면 BFF 바로 앞 프록시가 실제 클라이언트 주소를 확인해 맨 끝에 넣어야 한다.
+- `BFF_TRUSTED_PROXIES`를 비워 두면 전달 헤더를 무시한다. 이때 BFF가 프록시 뒤에 있으면 모든 사용자가 한 주소로 보여
+  **서비스 전체의 가입이 출처별 한도(기본 1시간 30회)로 제한된다.** 제한을 끄는 대신 더 엄격하게 동작하는 쪽을 택했다.
+  기동 로그에 경고를 남긴다. 프록시가 `X-Forwarded-For`를 비워 보내는 경우도 같다. 배포 전에 프록시와 이 값을 함께 설정한다.
+- BFF가 실제 연결 주소를 봐야 하므로 `server.forward-headers-strategy`는 `none`이어야 한다. 다른 값이나
+  `server.tomcat.remoteip.*` 헤더 설정이 있으면 기동하지 않는다.
 
 Auth의 `web-bff` 클라이언트에는 서비스 전용 `auth.account:register`가 필요하다.
 사용자용 `BFF_SCOPES`에 넣으면 기동을 거부한다. BFF가 private_key_jwt로 client_credentials를 요청하고

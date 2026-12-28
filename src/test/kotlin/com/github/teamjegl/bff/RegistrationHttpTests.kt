@@ -108,12 +108,18 @@ interface RegistrationHttpTests {
     }
 
     @Test
-    fun `anonymous session has a shared account request limit`() {
+    fun `anonymous session has separate registration and verification limits`() {
         val session = anonymousCookie()
         repeat(10) {
             mvc
                 .perform(accountPost(session, REGISTRATIONS, SIGNUP).header("Idempotency-Key", ACCOUNT_KEY))
                 .andExpect(status().isAccepted)
+        }
+        mvc
+            .perform(accountPost(session, REGISTRATIONS, SIGNUP).header("Idempotency-Key", ACCOUNT_KEY))
+            .andExpect(status().isTooManyRequests)
+        repeat(10) {
+            mvc.perform(accountPost(session, VERIFICATIONS, """{"token":"$PROOF"}""")).andExpect(status().isNoContent)
         }
         mvc.perform(accountPost(session, VERIFICATIONS, """{"token":"$PROOF"}""")).andExpect(status().isTooManyRequests)
     }
