@@ -14,7 +14,9 @@ import java.net.URI
 import java.net.URLEncoder
 import java.util.function.Function
 
+internal const val KEY_MISMATCH = "IDEMPOTENCY_KEY_MISMATCH"
 internal const val REGISTER_SCOPE = "auth.account:register"
+private const val UNPROCESSABLE_CONTENT = 422
 private const val TOO_MANY_REQUESTS = 429
 private const val RESPONSE_LIMIT = 16384
 
@@ -23,6 +25,7 @@ internal enum class AccountResult {
     VERIFIED,
     INVALID,
     INVALID_TOKEN,
+    MISMATCH,
     LIMITED,
     UNAVAILABLE,
 }
@@ -70,6 +73,14 @@ internal class RegistrationClient(
         return mapper.readTree(body)
     }
 
+    private fun unprocessable(
+        problem: JsonNode,
+        key: String?,
+    ): AccountResult {
+        val mismatch = key != null && problem.path("code").asString("") == KEY_MISMATCH
+        return if (mismatch) AccountResult.MISMATCH else AccountResult.UNAVAILABLE
+    }
+
     fun send(
         body: ByteArray,
         key: String?,
@@ -98,6 +109,10 @@ internal class RegistrationClient(
                     400 -> {
                         val code = read(response.body).path("code").asString("")
                         if (key == null && code == "AUTH_VERIFICATION_TOKEN_INVALID") AccountResult.INVALID_TOKEN else AccountResult.INVALID
+                    }
+
+                    UNPROCESSABLE_CONTENT -> {
+                        unprocessable(read(response.body), key)
                     }
 
                     TOO_MANY_REQUESTS -> {

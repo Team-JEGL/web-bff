@@ -85,7 +85,7 @@ interface ProfileImageHttpTests {
                 .andExpect(status().isForbidden)
                 .andExpect(content().contentType("application/problem+json"))
                 .andExpect(jsonPath("$.code").value("AUTH_FORBIDDEN"))
-                .andExpect(jsonPath("$.detail").value("policy"))
+                .andExpect(jsonPath("$.detail").doesNotExist())
                 .andExpect(jsonPath("$.instance").value(IMAGE_PATH))
                 .andExpect(jsonPath("$.internal").doesNotExist())
                 .andExpect(header().doesNotExist("X-Reason"))

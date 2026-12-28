@@ -3,7 +3,9 @@ package com.github.teamjegl.bff
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.dao.DataAccessException
+import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
+import org.springframework.http.MediaType
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken
 import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository
@@ -72,13 +74,18 @@ class SessionHttp(
         redirect(response, authorization.authorizationRequestUri)
     }
 
-    @PostMapping("/api/v1/auth/logout")
+    // `produces` rejects other media types with 406 before the session ends, but it ignores `q=0`, which [acceptsJson] checks.
+    @PostMapping("/api/v1/auth/logout", produces = [MediaType.APPLICATION_JSON_VALUE])
     @Suppress("ReturnCount")
     fun logout(
         authentication: OAuth2AuthenticationToken,
         request: HttpServletRequest,
         response: HttpServletResponse,
     ): LogoutResult? {
+        if (!acceptsJson(request.getHeaders(HttpHeaders.ACCEPT).toList())) {
+            problems.write(request, response, HttpStatus.NOT_ACCEPTABLE, "NOT_ACCEPTABLE")
+            return null
+        }
         val sessionId = request.getSession(false)?.id
         if (sessionId == null) {
             problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
@@ -125,6 +132,23 @@ class SessionHttp(
         return LogoutResult(redirect)
     }
 }
+
+/** RFC 9110 12.5.1: the most specific range that matches the response decides, and `q=0` there means not acceptable. */
+internal fun acceptsJson(accept: List<String>): Boolean {
+    val ranges = MediaType.parseMediaTypes(accept)
+    val matching = ranges.filter { it.includes(MediaType.APPLICATION_JSON) && it.hasOnlyResponseParameters() }
+    val fewestWildcards = matching.minOfOrNull { it.wildcards() }
+    return ranges.isEmpty() || matching.any { it.wildcards() == fewestWildcards && it.qualityValue > 0 }
+}
+
+/**
+ * The response has no media type parameters. `charset=UTF-8` still matches: JSON is always UTF-8 (RFC 8259 8.1) and common
+ * clients send it. Another charset or any other parameter asks for a representation this endpoint does not have.
+ */
+private fun MediaType.hasOnlyResponseParameters(): Boolean =
+    parameters.keys.all { it.equals("q", true) || (it.equals("charset", true) && charset == Charsets.UTF_8) }
+
+private fun MediaType.wildcards(): Int = listOf(isWildcardType, isWildcardSubtype).count { it }
 
 private const val MAX_RETURN_TO_LENGTH = 512
 

@@ -75,12 +75,13 @@ class ProfileImageResponseTest {
     @Test
     fun `client error problems are checked and sanitized while 401 stays bare`() {
         for (status in listOf(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN)) {
-            val result = fetch(problem(status.value(), "AUTH_FORBIDDEN", "kept detail", extra = true), PROBLEM, status)
+            val result = fetch(problem(status.value(), "AUTH_FORBIDDEN", "free text", extra = true), PROBLEM, status)
             assertThat(result.statusCode).isEqualTo(status)
             assertThat(result.headers.contentType.toString()).isEqualTo(PROBLEM)
             val body = mapper.readTree(result.body) as ObjectNode
             assertThat(body.get("code").asString()).isEqualTo("AUTH_FORBIDDEN")
-            assertThat(body.get("detail").asString()).isEqualTo("kept detail")
+            assertThat(body.has("detail")).isFalse()
+            assertThat(body.get("title").asString()).isEqualTo(status.reasonPhrase)
             assertThat(body.get("instance").asString()).isEqualTo(IMAGE_PATH)
             assertThat(body.has("internal")).isFalse()
         }

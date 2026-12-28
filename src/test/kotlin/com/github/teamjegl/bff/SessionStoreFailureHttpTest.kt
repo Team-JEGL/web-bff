@@ -167,9 +167,11 @@ class SessionStoreFailureHttpTest(
             .doThrow(RedisConnectionFailureException("sensitive-key"))
             .`when`(sessions)
             .save(any<AtomicRedisSession>() ?: placeholder)
-        doThrow(IllegalStateException("unrelated")).`when`(authorizationRequests).saveAuthorizationRequest(any(), any(), any())
 
-        assertUnavailable(send(LOGIN_PATH), LOGIN_PATH, output, "CONNECTION")
+        // An exception no longer reaches the error dispatch, but `sendError` for the unacceptable type does.
+        val response = send(SESSION_PATH, headers = mapOf("Accept" to "text/plain"))
+
+        assertUnavailable(response, SESSION_PATH, output, "CONNECTION")
     }
 
     @Test

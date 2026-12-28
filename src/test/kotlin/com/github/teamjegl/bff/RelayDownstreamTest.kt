@@ -90,6 +90,7 @@ class RelayDownstreamTest {
                     .describedAs(path)
                     .containsExactlyInAnyOrder("type", "title", "status", "instance", "code", "traceId")
                 assertThat(body.get("status").asInt()).isEqualTo(status)
+                assertThat(body.get("title").asString()).isEqualTo(HttpStatus.valueOf(status).reasonPhrase)
                 assertThat(body.get("code").asString()).isEqualTo("STORAGE_FAILED")
                 assertThat(body.get("traceId").asString()).isEqualTo(TRACE)
                 assertThat(body.get("instance").asString()).isEqualTo(path)

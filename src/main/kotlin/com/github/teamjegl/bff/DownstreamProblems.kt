@@ -1,5 +1,6 @@
 package com.github.teamjegl.bff
 
+import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.client.ClientHttpResponse
 import tools.jackson.databind.JsonNode
@@ -14,6 +15,10 @@ private val PROBLEM_CODE = Regex("^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")
 private val PROBLEM_INSTANCE = Regex("^/[^?#\\s]*$")
 private val TRACE_ID = Regex("^[0-9a-f]{32}$")
 private val ERROR_POINTER = Regex("^(#/(query|header)/[A-Za-z0-9_-]+|(/[^/]*)*)$")
+
+// The contract lets a pointer hold any text. Field names and array indexes are enough to find the rejected input.
+private val FORWARDED_POINTER = Regex("^(#/(query|header)/[A-Za-z0-9_-]{1,64}|(/[A-Za-z0-9_-]{1,64}){0,8})$")
+
 private val ERROR_CODE = Regex("^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$")
 
 /** Members the schema requires; none of them is meant to describe the cause. */
@@ -35,7 +40,8 @@ internal class ProblemRelay(
 /**
  * Reads a downstream 4xx or 5xx body for the browser, or returns null when the caller must answer 503 instead: the
  * body is not `application/problem+json`, exceeds the limit, fails [contractProblem] or holds a secret.
- * A 5xx keeps only [REQUIRED_PROBLEM_FIELDS], because `detail` and `errors` could expose internal error text.
+ * Free text never crosses: `title` becomes the fixed phrase of the status and every `detail` is dropped. An `errors`
+ * item keeps `code` and a `pointer` made of plain field names. A 5xx keeps only [REQUIRED_PROBLEM_FIELDS].
  * Malformed JSON and read failures throw, and every caller maps those to 503 as well.
  */
 internal fun downstreamProblem(
@@ -43,15 +49,22 @@ internal fun downstreamProblem(
     mapper: ObjectMapper,
     relay: ProblemRelay,
 ): ByteArray? {
-    val members = if (response.statusCode.is5xxServerError) REQUIRED_PROBLEM_FIELDS else relay.members
+    val status = response.statusCode
+    val members = if (status.is5xxServerError) REQUIRED_PROBLEM_FIELDS else relay.members
     val problem =
         downstreamObject(response, MediaType.APPLICATION_PROBLEM_JSON, mapper, relay.limit)
-            ?.let { contractProblem(it, response.statusCode.value(), relay.instance) }
+            ?.let { contractProblem(it, status.value(), relay.instance) }
             ?.retain(members)
-    return problem
-        ?.let(mapper::writeValueAsString)
-        ?.takeIf { json -> relay.secrets.none(json::contains) }
-        ?.toByteArray()
+    // Checked before free text is removed, so a service that echoes a token is always refused.
+    if (problem == null || mapper.writeValueAsString(problem).let { json -> relay.secrets.any(json::contains) }) return null
+    problem.put("title", HttpStatus.resolve(status.value())?.reasonPhrase ?: "Request failed")
+    problem.remove("detail")
+    (problem.get("errors") as? ArrayNode)?.let { errors ->
+        errors.removeIf { !FORWARDED_POINTER.matches(it.path("pointer").asString()) }
+        errors.forEach { (it as ObjectNode).remove("detail") }
+        if (errors.isEmpty) problem.remove("errors")
+    }
+    return mapper.writeValueAsBytes(problem)
 }
 
 /** Reads a JSON object of the given media type, or null when the type, size or JSON kind does not match. */

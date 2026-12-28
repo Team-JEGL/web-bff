@@ -18,6 +18,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 private const val HMAC = "HmacSHA256"
+private const val KEY_ID_BYTES = 8
 private const val MAX_LIMIT = 1_000_000
 
 /** A fixed window. A window without a unit is read as seconds. */
@@ -145,6 +146,12 @@ internal class RegistrationLimits(
 
     fun allowVerification(request: HttpServletRequest): Boolean =
         take(Counter("verification:source", sources.of(request), policy.verificationSource))
+
+    /** Names the secret behind [fingerprint], so that a fingerprint made with another one is not taken for another request. */
+    val fingerprintKeyId: String = HexFormat.of().formatHex(hmac(secret, "registration request key id"), 0, KEY_ID_BYTES)
+
+    /** Identifies a request in Redis without making its email or password guessable from there. */
+    fun fingerprint(request: String): String = HexFormat.of().formatHex(hmac(secret, "registration request\n$request"))
 
     @Suppress("SpreadOperator")
     private fun take(vararg counters: Counter): Boolean {

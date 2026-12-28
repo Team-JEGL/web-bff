@@ -2,7 +2,6 @@ package com.github.teamjegl.bff
 
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
-import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.web.bind.annotation.PostMapping
@@ -10,7 +9,6 @@ import org.springframework.web.bind.annotation.RestController
 import tools.jackson.core.JacksonException
 import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.ObjectMapper
-import java.time.Duration
 
 internal const val REGISTRATIONS = "/api/v1/registrations"
 internal const val VERIFICATIONS = "/api/v1/email-verifications"
@@ -21,7 +19,7 @@ private val localePattern = Regex("[a-z]{2,3}(-[A-Z]{2})?")
 @RestController
 internal class RegistrationHttp(
     private val client: RegistrationClient,
-    private val redis: StringRedisTemplate,
+    private val records: RegistrationRecords,
     private val limits: RegistrationLimits,
     private val problems: ProblemResponses,
     private val mapper: ObjectMapper,
@@ -31,6 +29,12 @@ internal class RegistrationHttp(
             .reader()
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+
+    /** [content] is what auth-service receives; [fields] is the whole accepted request, used to compare reused keys. */
+    private class Submission(
+        val content: ByteArray,
+        val fields: List<String>,
+    )
 
     @PostMapping(REGISTRATIONS)
     fun register(
@@ -53,7 +57,7 @@ internal class RegistrationHttp(
         response: HttpServletResponse,
         key: String?,
     ) {
-        val body =
+        val submission =
             try {
                 parse(request, key != null)
             } catch (_: JacksonException) {
@@ -61,14 +65,14 @@ internal class RegistrationHttp(
             } catch (_: IllegalArgumentException) {
                 null
             }
-        val result = if (body == null) AccountResult.INVALID else submit(request, body, key)
+        val result = if (submission == null) AccountResult.INVALID else submit(request, submission, key)
         respond(request, response, result)
     }
 
     private fun parse(
         request: HttpServletRequest,
         register: Boolean,
-    ): ByteArray {
+    ): Submission {
         require(request.queryString == null && request.contentLengthLong <= BODY_LIMIT)
         require(MediaType.APPLICATION_JSON.includes(MediaType.parseMediaType(request.contentType.orEmpty())))
         val bytes = request.inputStream.readNBytes(BODY_LIMIT + 1)
@@ -77,25 +81,29 @@ internal class RegistrationHttp(
         require(node.isObject && node.all { it.isString && it.asString().isNotBlank() })
         if (!register) {
             require(node.size() == 1 && node.path("token").asString("").length in 16..128)
-            return mapper.writeValueAsBytes(node)
+            return Submission(mapper.writeValueAsBytes(node), emptyList())
         }
         val email = node.path("email").asString("")
         val password = node.path("password").asString("")
-        require(node.size() == 3 && localePattern.matches(node.path("locale").asString("")))
+        val locale = node.path("locale").asString("")
+        require(node.size() == 3 && localePattern.matches(locale))
         require(email.length in 1..254 && '@' in email && password.length in 1..128)
-        return mapper.writeValueAsBytes(mapOf("email" to email, "password" to password))
+        return Submission(
+            mapper.writeValueAsBytes(mapOf("email" to email, "password" to password)),
+            listOf(email, password, locale),
+        )
     }
 
     @Suppress("TooGenericExceptionCaught")
     private fun submit(
         request: HttpServletRequest,
-        body: ByteArray,
+        submission: Submission,
         key: String?,
     ): AccountResult =
         try {
             val session = requireNotNull(request.getSession(false)).id
             val operation = if (key == null) "verification" else "registration"
-            if (limits.allowSession(operation, session)) dispatch(request, body, key, session) else AccountResult.LIMITED
+            if (limits.allowSession(operation, session)) dispatch(request, submission, key, session) else AccountResult.LIMITED
         } catch (_: Exception) {
             // Never log upstream bodies, validation exceptions, credentials or assertions.
             AccountResult.UNAVAILABLE
@@ -103,20 +111,20 @@ internal class RegistrationHttp(
 
     private fun dispatch(
         request: HttpServletRequest,
-        body: ByteArray,
+        submission: Submission,
         key: String?,
         session: String,
     ): AccountResult {
-        if (key == null) return if (limits.allowVerification(request)) client.send(body, null) else AccountResult.LIMITED
-        val cache = "bff:registration:$session:$key"
-        val values = redis.opsForValue()
-        if (values.setIfAbsent(cache, "pending", Duration.ofSeconds(30)) != true) {
-            return if (values.get(cache) == "accepted") AccountResult.ACCEPTED else AccountResult.LIMITED
-        }
+        if (key == null) return if (limits.allowVerification(request)) client.send(submission.content, null) else AccountResult.LIMITED
+        val claim =
+            when (val claimed = records.claim(session, key, submission.fields)) {
+                is RegistrationClaim.Known -> return claimed.result
+                is RegistrationClaim.Owned -> claimed
+            }
         // A replay answered above sends no mail, so only requests that reach auth-service count here.
-        val email = mapper.readTree(body).path("email").asString()
-        val result = if (limits.allowRegistration(request, email)) client.send(body, key) else AccountResult.LIMITED
-        if (result == AccountResult.ACCEPTED) values.set(cache, "accepted", Duration.ofDays(1)) else redis.delete(cache)
+        val email = submission.fields.first()
+        val result = if (limits.allowRegistration(request, email)) client.send(submission.content, key) else AccountResult.LIMITED
+        if (result == AccountResult.ACCEPTED) records.accept(claim) else records.release(claim)
         return result
     }
 
@@ -142,6 +150,10 @@ internal class RegistrationHttp(
 
             AccountResult.INVALID_TOKEN -> {
                 problems.write(request, response, HttpStatus.BAD_REQUEST, "AUTH_VERIFICATION_TOKEN_INVALID")
+            }
+
+            AccountResult.MISMATCH -> {
+                problems.write(request, response, HttpStatus.UNPROCESSABLE_CONTENT, KEY_MISMATCH)
             }
 
             AccountResult.LIMITED -> {
