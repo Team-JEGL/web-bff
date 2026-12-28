@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.context.annotation.Primary
 import org.springframework.core.annotation.Order
 import org.springframework.dao.DataAccessException
 import org.springframework.data.redis.connection.RedisConnectionFactory
@@ -59,6 +60,10 @@ class SessionSecurity {
         @Value("\${spring.session.redis.namespace:${RedisSessionRepository.DEFAULT_KEY_NAMESPACE}}")
         namespace: String = RedisSessionRepository.DEFAULT_KEY_NAMESPACE,
     ): AtomicRedisSessionRepository = AtomicRedisSessionRepository(connectionFactory, policy.idleTimeout, namespace)
+
+    @Bean
+    @Primary
+    fun sessionStore(sessions: AtomicRedisSessionRepository) = SessionStore(sessions)
 
     @Bean
     fun cookieSerializer() =
@@ -228,7 +233,7 @@ private class SessionBoundary(
             try {
                 invalidateExpiredOrRevokedSession(request)
             } catch (failure: DataAccessException) {
-                log.warn("code=SESSION_REVOCATION_REDIS_UNAVAILABLE exception={}", failure.javaClass.simpleName)
+                log.warn("code=SESSION_REVOCATION_REDIS_UNAVAILABLE exception={}", redisFailureName(failure))
                 return problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
             }
         if (revoked && SESSION_TOKEN_REQUEST.matches(request)) {
