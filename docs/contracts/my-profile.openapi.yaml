@@ -15,7 +15,7 @@ paths:
           operationId: getMyProfile
       responses:
         '200':
-          description: The user-service Profile representation
+          description: The user-service Profile representation; when preferences.appearanceMode is missing or not LIGHT, DARK or SYSTEM, web-bff keeps 200 and omits that member (D-V41-37)
           headers:
             ETag:
               description: Current entity tag for a subsequent PATCH If-Match header
