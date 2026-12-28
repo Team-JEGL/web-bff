@@ -1,0 +1,152 @@
+package com.github.teamjegl.bff
+
+import com.nimbusds.jose.jwk.JWK
+import jakarta.servlet.http.HttpServletRequest
+import org.slf4j.LoggerFactory
+import org.springframework.boot.context.properties.ConfigurationProperties
+import org.springframework.boot.convert.DurationUnit
+import org.springframework.core.env.Environment
+import org.springframework.data.redis.core.StringRedisTemplate
+import org.springframework.data.redis.core.script.DefaultRedisScript
+import org.springframework.security.oauth2.client.registration.ClientRegistration
+import org.springframework.stereotype.Component
+import java.time.Duration
+import java.time.temporal.ChronoUnit
+import java.util.HexFormat
+import java.util.function.Function
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+private const val HMAC = "HmacSHA256"
+private const val MAX_LIMIT = 1_000_000
+
+/** A fixed window. A window without a unit is read as seconds. */
+data class RequestLimit(
+    val limit: Int,
+    @param:DurationUnit(ChronoUnit.SECONDS) val window: Duration,
+) {
+    init {
+        require(limit in 1..MAX_LIMIT) { "limit must be between 1 and $MAX_LIMIT" }
+        require(window >= Duration.ofSeconds(1) && window <= Duration.ofDays(1)) { "window must be between 1s and 1d" }
+    }
+}
+
+@ConfigurationProperties("bff.registration-limits")
+data class RegistrationLimitPolicy(
+    val session: RequestLimit,
+    val email: RequestLimit,
+    val source: RequestLimit,
+    val total: RequestLimit,
+    val verificationSource: RequestLimit,
+    val trustedProxies: List<String> = emptyList(),
+)
+
+/**
+ * Checks every counter and only then increments them, so a request refused by one limit never uses up another, in particular the
+ * total. Returns the 1-based index of the exhausted counter, or 0.
+ */
+private val takeAll =
+    DefaultRedisScript(
+        """
+        for i=1,#KEYS do
+          if tonumber(redis.call('GET',KEYS[i]) or '0')>=tonumber(ARGV[2*i-1]) then return i end
+        end
+        for i=1,#KEYS do
+          if redis.call('INCR',KEYS[i])==1 then redis.call('PEXPIRE',KEYS[i],ARGV[2*i]) end
+        end
+        return 0
+        """.trimIndent(),
+        Long::class.javaObjectType,
+    )
+
+@Component
+internal class RegistrationLimits(
+    private val policy: RegistrationLimitPolicy,
+    private val redis: StringRedisTemplate,
+    registration: ClientRegistration,
+    clientKey: Function<ClientRegistration, JWK>,
+    environment: Environment,
+) {
+    private class Counter(
+        val scope: String,
+        val subject: String,
+        val limit: RequestLimit,
+    )
+
+    private val log = LoggerFactory.getLogger(javaClass)
+    private val sources = ClientSource(policy.trustedProxies)
+
+    // Every instance already shares this secret. Deriving from it keeps addresses unguessable from Redis without a new one.
+    private val secret =
+        SecretKeySpec(
+            hmac(
+                SecretKeySpec(
+                    clientKey
+                        .apply(registration)
+                        .toRSAKey()
+                        .privateExponent
+                        .decode(),
+                    HMAC,
+                ),
+                "web-bff registration limits v1",
+            ),
+            HMAC,
+        )
+
+    init {
+        // These rewrite the peer address from client headers before this class can see it.
+        val strategy = environment.getProperty("server.forward-headers-strategy", "none")
+        require(strategy.equals("none", true)) { "server.forward-headers-strategy must be none" }
+        for (name in listOf("server.tomcat.remoteip.remote-ip-header", "server.tomcat.remoteip.protocol-header")) {
+            require(environment.getProperty(name).isNullOrEmpty()) { "$name must not be set" }
+        }
+        if (policy.trustedProxies.isEmpty()) {
+            log.warn("No trusted proxy configured: clients behind a proxy share one registration source limit")
+        }
+    }
+
+    fun allowSession(
+        operation: String,
+        session: String,
+    ): Boolean = take(Counter("$operation:session", session, policy.session))
+
+    /** Counts requests, never outcomes, so the answer cannot depend on whether an account exists. */
+    fun allowRegistration(
+        request: HttpServletRequest,
+        email: String,
+    ): Boolean =
+        take(
+            Counter("registration:source", sources.of(request), policy.source),
+            // Same normalization as auth-service, so spellings of one account share a counter.
+            Counter("registration:email", email.trim().lowercase(), policy.email),
+            Counter("registration:total", "", policy.total),
+        )
+
+    fun allowVerification(request: HttpServletRequest): Boolean =
+        take(Counter("verification:source", sources.of(request), policy.verificationSource))
+
+    @Suppress("SpreadOperator")
+    private fun take(vararg counters: Counter): Boolean {
+        val arguments =
+            counters.flatMap {
+                listOf(
+                    it.limit.limit.toString(),
+                    it.limit.window
+                        .toMillis()
+                        .toString(),
+                )
+            }
+        val exhausted = redis.execute(takeAll, counters.map(::key), *arguments.toTypedArray()).toInt()
+        if (exhausted > 0) log.info("code=RATE_LIMITED limit={}", counters[exhausted - 1].scope)
+        return exhausted == 0
+    }
+
+    // The shared hash tag keeps one script's keys in one slot.
+    private fun key(counter: Counter): String =
+        "bff:{registration-limit}:${counter.scope}:${HexFormat.of().formatHex(hmac(secret, counter.subject))}"
+
+    private fun hmac(
+        key: SecretKeySpec,
+        value: String,
+    ): ByteArray = Mac.getInstance(HMAC).run { init(key).let { doFinal(value.toByteArray()) } }
+}

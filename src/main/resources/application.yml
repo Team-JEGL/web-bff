@@ -5,6 +5,8 @@ spring:
     redis:
       timeout: 3s
 server:
+  # Registration limits need the real peer address. The BFF reads X-Forwarded-For itself, from trusted proxies only.
+  forward-headers-strategy: none
   tomcat:
     threads:
       max: ${SERVER_TOMCAT_THREADS_MAX:200}
@@ -17,4 +19,21 @@ bff:
     max-concurrent: ${BFF_CONTENT_PAGE_MAX_CONCURRENT:4}
   profile-image:
     max-concurrent: ${BFF_PROFILE_IMAGE_MAX_CONCURRENT:8}
+  registration-limits:
+    session:
+      limit: ${BFF_REGISTRATION_SESSION_LIMIT:10}
+      window: ${BFF_REGISTRATION_SESSION_WINDOW:1m}
+    email:
+      limit: ${BFF_REGISTRATION_EMAIL_LIMIT:5}
+      window: ${BFF_REGISTRATION_EMAIL_WINDOW:1h}
+    source:
+      limit: ${BFF_REGISTRATION_SOURCE_LIMIT:30}
+      window: ${BFF_REGISTRATION_SOURCE_WINDOW:1h}
+    total:
+      limit: ${BFF_REGISTRATION_TOTAL_LIMIT:300}
+      window: ${BFF_REGISTRATION_TOTAL_WINDOW:1h}
+    verification-source:
+      limit: ${BFF_VERIFICATION_SOURCE_LIMIT:60}
+      window: ${BFF_VERIFICATION_SOURCE_WINDOW:10m}
+    trusted-proxies: ${BFF_TRUSTED_PROXIES:}
 # Heap sizing example only. Set -Xms512m -Xmx1g when starting the JVM.
