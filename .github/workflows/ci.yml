@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_call: # release.yml builds a tag with these same jobs
 
 permissions:
   contents: read
@@ -28,7 +29,19 @@ jobs:
           distribution: temurin
           java-version: '25'
       - name: Build, test and verify coverage
-        run: ./gradlew --no-daemon --continue build
+        run: ./gradlew --no-daemon --continue ${{ github.ref_type == 'tag' && '--no-build-cache' || '' }} build
+      - name: Test the release scripts
+        run: bash scripts/release-test.sh
+      - name: Package and hash the JAR without publishing
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash scripts/release-package.sh web-bff "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-web-bff
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 3
 
   secrets:
     name: Secret scan
