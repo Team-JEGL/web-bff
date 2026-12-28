@@ -140,7 +140,10 @@ class ProfileDownstream(
 
     private fun profileFields(source: ObjectNode): ObjectNode =
         source.retain(PROFILE_FIELDS).apply {
-            (get("preferences") as? ObjectNode)?.retain(listOf("locale", "timeZone"))
+            (get("preferences") as? ObjectNode)?.retain(listOf("locale", "timeZone", "appearanceMode"))?.apply {
+                // PATCH may already be stored, so omit a bad display value instead of failing or inventing SYSTEM.
+                if (get("appearanceMode")?.takeIf { it.isString }?.asString() !in APPEARANCE_MODES) remove("appearanceMode")
+            }
             (get("growth") as? ObjectNode)?.retain(listOf("level", "totalExperience"))
         }
 
@@ -148,6 +151,7 @@ class ProfileDownstream(
 
     private companion object {
         const val MAX_RESPONSE_BYTES = 64 * 1024
+        val APPEARANCE_MODES = setOf("LIGHT", "DARK", "SYSTEM")
         val PROFILE_FIELDS =
             listOf(
                 "userId",
