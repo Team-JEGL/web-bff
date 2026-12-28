@@ -2,7 +2,6 @@ package com.github.teamjegl.bff
 
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
-import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.web.bind.annotation.PostMapping
@@ -10,7 +9,6 @@ import org.springframework.web.bind.annotation.RestController
 import tools.jackson.core.JacksonException
 import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.ObjectMapper
-import java.time.Duration
 
 internal const val REGISTRATIONS = "/api/v1/registrations"
 internal const val VERIFICATIONS = "/api/v1/email-verifications"
@@ -21,7 +19,7 @@ private val localePattern = Regex("[a-z]{2,3}(-[A-Z]{2})?")
 @RestController
 internal class RegistrationHttp(
     private val client: RegistrationClient,
-    private val redis: StringRedisTemplate,
+    private val records: RegistrationRecords,
     private val limits: RegistrationLimits,
     private val problems: ProblemResponses,
     private val mapper: ObjectMapper,
@@ -32,10 +30,10 @@ internal class RegistrationHttp(
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
-    /** [content] is what auth-service receives; [identity] is the whole accepted request, used to compare reused keys. */
+    /** [content] is what auth-service receives; [fields] is the whole accepted request, used to compare reused keys. */
     private class Submission(
         val content: ByteArray,
-        val identity: String,
+        val fields: List<String>,
     )
 
     @PostMapping(REGISTRATIONS)
@@ -83,7 +81,7 @@ internal class RegistrationHttp(
         require(node.isObject && node.all { it.isString && it.asString().isNotBlank() })
         if (!register) {
             require(node.size() == 1 && node.path("token").asString("").length in 16..128)
-            return Submission(mapper.writeValueAsBytes(node), "")
+            return Submission(mapper.writeValueAsBytes(node), emptyList())
         }
         val email = node.path("email").asString("")
         val password = node.path("password").asString("")
@@ -92,7 +90,7 @@ internal class RegistrationHttp(
         require(email.length in 1..254 && '@' in email && password.length in 1..128)
         return Submission(
             mapper.writeValueAsBytes(mapOf("email" to email, "password" to password)),
-            mapper.writeValueAsString(listOf(email, password, locale)),
+            listOf(email, password, locale),
         )
     }
 
@@ -118,33 +116,17 @@ internal class RegistrationHttp(
         session: String,
     ): AccountResult {
         if (key == null) return if (limits.allowVerification(request)) client.send(submission.content, null) else AccountResult.LIMITED
-        val cache = "bff:registration:$session:$key"
-        val fingerprint = limits.fingerprint(submission.identity)
-        val values = redis.opsForValue()
-        if (values.setIfAbsent(cache, "pending:$fingerprint", Duration.ofSeconds(30)) != true) {
-            return reused(values.get(cache), fingerprint)
-        }
+        val claim =
+            when (val claimed = records.claim(session, key, submission.fields)) {
+                is RegistrationClaim.Known -> return claimed.result
+                is RegistrationClaim.Owned -> claimed
+            }
         // A replay answered above sends no mail, so only requests that reach auth-service count here.
-        val email = mapper.readTree(submission.content).path("email").asString()
+        val email = submission.fields.first()
         val result = if (limits.allowRegistration(request, email)) client.send(submission.content, key) else AccountResult.LIMITED
-        if (result == AccountResult.ACCEPTED) values.set(cache, "accepted:$fingerprint", Duration.ofDays(1)) else redis.delete(cache)
+        if (result == AccountResult.ACCEPTED) records.accept(claim) else records.release(claim)
         return result
     }
-
-    private fun reused(
-        stored: String?,
-        fingerprint: String,
-    ): AccountResult =
-        when {
-            // The first request failed and released the key in the meantime.
-            stored == null -> AccountResult.LIMITED
-
-            stored.substringAfter(':') != fingerprint -> AccountResult.MISMATCH
-
-            stored.startsWith("accepted:") -> AccountResult.ACCEPTED
-
-            else -> AccountResult.LIMITED
-        }
 
     private fun respond(
         request: HttpServletRequest,

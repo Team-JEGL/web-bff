@@ -3,9 +3,13 @@ package com.github.teamjegl.bff
 import jakarta.servlet.DispatcherType
 import jakarta.servlet.FilterChain
 import jakarta.servlet.RequestDispatcher
+import jakarta.servlet.ServletException
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
+import org.apache.coyote.BadRequestException
+import org.apache.tomcat.util.http.InvalidParameterException
 import org.slf4j.LoggerFactory
+import org.slf4j.event.Level
 import org.springframework.boot.webmvc.error.ErrorController
 import org.springframework.core.annotation.Order
 import org.springframework.http.HttpHeaders
@@ -51,20 +55,29 @@ class RejectedRequests(
     }
 }
 
+/** Replaces a failure after the response started. The container logs it, so it has no message, cause or stack trace. */
+internal class ResponseAborted : ServletException("RESPONSE_ABORTED") {
+    override fun fillInStackTrace(): Throwable = this
+}
+
 /**
- * Keeps the original status when the error dispatch itself fails, for example because the session that caused the
- * error is read again. Session store failures are answered earlier, by [SessionStoreFailureFilter].
+ * Answers every failure no other code handled, before the container sees it: the container would log the exception
+ * message, which can hold an email address or a token. Logs only a fixed code, the exception class and the trace ID.
+ * Session store failures are answered earlier, by [SessionStoreFailureFilter].
+ *
+ * A failure in the error dispatch, for example because it reads the session again, keeps the original status. When the
+ * response has already started, the failure is rethrown without details so that the container closes the connection.
  */
 @Component
 @Order(SessionRepositoryFilter.DEFAULT_ORDER - 2)
-class FailedErrorDispatchFilter(
+class UnhandledFailureFilter(
     private val problems: ProblemResponses,
 ) : OncePerRequestFilter() {
     private val log = LoggerFactory.getLogger(javaClass)
 
-    override fun shouldNotFilter(request: HttpServletRequest): Boolean = request.dispatcherType != DispatcherType.ERROR
-
     override fun shouldNotFilterErrorDispatch(): Boolean = false
+
+    override fun shouldNotFilterAsyncDispatch(): Boolean = false
 
     @Suppress("TooGenericExceptionCaught")
     override fun doFilterInternal(
@@ -75,11 +88,37 @@ class FailedErrorDispatchFilter(
         try {
             filterChain.doFilter(request, response)
         } catch (failure: Exception) {
-            if (response.isCommitted) throw failure
-            // Exception messages can contain session data, so log only the type.
-            log.warn("code=ERROR_DISPATCH_FAILED exception={}", failure.javaClass.simpleName)
-            response.resetBuffer()
-            problems.writeDispatched(request, response)
+            answer(request, response, failure)
+        }
+    }
+
+    private fun answer(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        failure: Exception,
+    ) {
+        // MVC wraps failures raised in a controller.
+        val cause = generateSequence<Throwable>(failure) { (it as? ServletException)?.cause }.last()
+        val dispatchedError = request.dispatcherType == DispatcherType.ERROR
+        // The container reports malformed parameters and request bodies with these types.
+        val badRequest = !dispatchedError && (cause is InvalidParameterException || cause is BadRequestException)
+        val code =
+            when {
+                response.isCommitted -> "RESPONSE_ABORTED"
+                dispatchedError -> "ERROR_DISPATCH_FAILED"
+                badRequest -> "MALFORMED_REQUEST"
+                else -> "UNHANDLED_FAILURE"
+            }
+        val traceId = newTraceId()
+        log
+            .atLevel(if (code == "UNHANDLED_FAILURE") Level.ERROR else Level.WARN)
+            .log("code={} exception={} traceId={}", code, cause.javaClass.name, traceId)
+        if (response.isCommitted) throw ResponseAborted()
+        response.resetForProblem()
+        when {
+            dispatchedError -> problems.writeDispatched(request, response, traceId)
+            badRequest -> problems.write(request, response, HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", traceId = traceId)
+            else -> problems.write(request, response, HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", traceId = traceId)
         }
     }
 }
@@ -100,6 +139,7 @@ private val CODES =
 private fun ProblemResponses.writeDispatched(
     request: HttpServletRequest,
     response: HttpServletResponse,
+    traceId: String = newTraceId(),
 ) {
     val original = (request.getAttribute(RequestDispatcher.ERROR_STATUS_CODE) as? Int)?.let(HttpStatus::resolve)
     val code = original?.let(CODES::get)
@@ -111,5 +151,5 @@ private fun ProblemResponses.writeDispatched(
         }
     // A request rejected before the security chain has no cache header yet.
     response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store")
-    write(request, response, status, code ?: CODES.getValue(status))
+    write(request, response, status, code ?: CODES.getValue(status), traceId = traceId)
 }

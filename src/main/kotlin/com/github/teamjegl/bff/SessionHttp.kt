@@ -3,6 +3,7 @@ package com.github.teamjegl.bff
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.dao.DataAccessException
+import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
@@ -73,7 +74,7 @@ class SessionHttp(
         redirect(response, authorization.authorizationRequestUri)
     }
 
-    // `produces` rejects an unacceptable response with 406 before the session ends.
+    // `produces` rejects other media types with 406 before the session ends, but it ignores `q=0`, which [acceptsJson] checks.
     @PostMapping("/api/v1/auth/logout", produces = [MediaType.APPLICATION_JSON_VALUE])
     @Suppress("ReturnCount")
     fun logout(
@@ -81,6 +82,10 @@ class SessionHttp(
         request: HttpServletRequest,
         response: HttpServletResponse,
     ): LogoutResult? {
+        if (!acceptsJson(request.getHeaders(HttpHeaders.ACCEPT).toList())) {
+            problems.write(request, response, HttpStatus.NOT_ACCEPTABLE, "NOT_ACCEPTABLE")
+            return null
+        }
         val sessionId = request.getSession(false)?.id
         if (sessionId == null) {
             problems.write(request, response, HttpStatus.UNAUTHORIZED, "BFF_SESSION_REQUIRED")
@@ -126,6 +131,30 @@ class SessionHttp(
         }
         return LogoutResult(redirect)
     }
+}
+
+private const val EXACT_RANGE = 3
+
+/** RFC 9110 12.5.1: the most specific range that covers `application/json` decides, and `q=0` there means not acceptable. */
+internal fun acceptsJson(accept: List<String>): Boolean {
+    val ranges = MediaType.parseMediaTypes(accept)
+    val decisive =
+        ranges
+            .filter { it.includes(MediaType.APPLICATION_JSON) }
+            .groupBy {
+                when {
+                    it.isWildcardType -> 1
+
+                    it.isWildcardSubtype -> 2
+
+                    // The response has no such parameter, so this range counts only when no other one matches.
+                    it.parameters.keys.any { name -> name.lowercase() !in setOf("q", "charset") } -> 0
+
+                    else -> EXACT_RANGE
+                }
+            }.maxByOrNull { it.key }
+            ?.value
+    return ranges.isEmpty() || decisive.orEmpty().any { it.qualityValue > 0 }
 }
 
 private const val MAX_RETURN_TO_LENGTH = 512

@@ -44,7 +44,8 @@ OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callbac
 
 가입 입력을 변경하면 새 키를 사용한다. 같은 익명 세션의 같은 키로 접수된 202는 Redis에 하루 동안
 성공 표시와 요청의 HMAC만 남겨 재사용한다. 같은 키로 이메일·비밀번호·locale 중 하나라도 다른 요청이 오면
-Auth를 호출하지 않고 422 `IDEMPOTENCY_KEY_MISMATCH`로 거부한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 429는 `Retry-After`를 따른다.
+Auth를 호출하지 않고 422 `IDEMPOTENCY_KEY_MISMATCH`로 거부한다. HMAC에는 세션과 멱등 키도 넣어 같은 입력끼리 연결되지 않게 한다.
+저장 형식이나 서명 키가 달라 비교할 수 없는 값은 접수나 불일치로 단정하지 않고 503으로 거부한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 429는 `Retry-After`를 따른다.
 잘못된 입력은 400, CSRF·출처 거부는 403, 의존성 오류는 503이다.
 
 ### 가입·이메일 인증 요청 제한
@@ -145,6 +146,8 @@ OAuth/OIDC 프로토콜 엔드포인트는 Problem 규약의 예외다. 유효�
 | 500 | `INTERNAL_ERROR` | 하위 서비스의 500은 검증한 `code`·`type`·`traceId`를 유지한다 |
 
 500은 자체 오류와 하위 오류 모두 `title`이 `Internal Server Error`이고 필수 6개 필드만 있다. 예외 메시지는 응답에 넣지 않는다.
+처리되지 않은 예외는 로그에도 메시지와 스택 없이 고정 코드(`UNHANDLED_FAILURE` 등), 예외 클래스명, `traceId`만 남긴다.
+응답 전송이 시작된 뒤의 실패는 연결을 끊어 본문이 불완전함을 알린다.
 
 ## 본인 프로필
 
@@ -159,7 +162,7 @@ PATCH는 `application/merge-patch+json`, 선택적인 `If-Match`, 필수 `X-CSRF
 성공 응답의 `ETag`를 전달하고 모든 응답에 `Cache-Control: no-store`를 적용한다.
 하위 서비스 연결과 응답에는 각각 3초, 5초 제한을 적용한다. 연결·응답 실패는 503 Problem으로 반환한다.
 user-service의 4xx(401 제외)·5xx Problem은 계약 형식에 맞으면 상태 코드, `code`, `traceId`를 유지해 전달하고, 맞지 않으면 503 `DEPENDENCY_UNAVAILABLE`로 바꾼다.
-전달하는 4xx Problem에는 계약 필드만 남긴다. 5xx Problem에서는 내부 오류 문구가 드러나지 않도록 `detail`과 `errors`도 제거하고
+전달하는 Problem의 `title`은 상태별 고정 문구로 바꾸고 `detail`은 모두 제거한다. 4xx의 `errors`에는 `code`와 일반 필드 이름으로 된 `pointer`만 남긴다. 5xx에서는 `errors`도 제거하고
 필수 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`)만 전달한다. 이 규칙은 프로필·프로필 이미지·소셜·콘텐츠 경로에 똑같이 적용한다.
 하위 서비스의 `Retry-After` 헤더는 전달하지 않는다.
 
@@ -215,7 +218,7 @@ OP에 갱신 요청을 보낸 뒤 결과를 저장하지 못한 세션은 같은
 200 응답은 JPEG·PNG·WebP 원본 바이트를 최대 5 MiB까지 그대로 전달하고
 `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`을 붙인다.
 하위 400·403·404와 5xx Problem은 상태 코드, `code`, `traceId`를 유지한다. 계약 형식을 검사해 계약 필드만 남기고 `instance`를 브라우저 경로로 바꿔 전달한다.
-비공개 이미지와 없는 이미지는 하위에서 같은 404이므로, 5xx와 마찬가지로 404에서도 원인을 담을 수 있는 `detail`과 `errors`를 제거한다.
+비공개 이미지와 없는 이미지는 하위에서 같은 404이므로, 5xx와 마찬가지로 404에서도 원인을 담을 수 있는 `errors`를 제거한다.
 형식이 맞지 않는 Problem(5xx 포함), 그 밖의 상태, 연결 실패·시간 초과·상한 초과는 503 `DEPENDENCY_UNAVAILABLE`이다.
 
 이미지 GET은 BFF 인스턴스마다 동시 처리 한도 8건을 둔다(`bff.profile-image.max-concurrent`,
@@ -248,7 +251,7 @@ BFF는 세션 Access Token의 `aud`에 해당 서비스가 있고 `scope`에 경
 상태 변경 요청에는 프로필과 같은 Origin·`X-CSRF-Token` 검사를 적용한다. 쿠키나 CSRF 헤더는 하위로 보내지 않는다.
 성공 응답은 JSON 객체만 전달하고 `ETag`와 content-service의 `Location`만 넘긴다.
 하위 4xx(401 제외)와 5xx는 계약 Problem 스키마로 검사하고, 맞으면 상태 코드, `code`, `traceId`를 유지한다. 필드 타입·형식·길이가 맞고 `errors` 항목이 정확히 FieldError(`pointer`, `code`, `detail`)일 때만
-계약 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`, `detail`, `errors`)를 전달하고, 확장 필드는 버린다. 5xx에서는 `detail`과 `errors`도 버린다. 맞지 않으면 503이다.
+계약 필드(`type`, `title`, `status`, `instance`, `code`, `traceId`, `errors`)를 위와 같이 정리해 전달하고, `detail`과 확장 필드는 버린다. 5xx에서는 `errors`도 버린다. 맞지 않으면 503이다.
 형식이 맞지 않는 응답(5xx 포함), 세션 토큰이 섞인 응답, 연결 실패·시간 초과는 하위 세부 정보 없이 503 `DEPENDENCY_UNAVAILABLE`로 반환한다.
 base URL을 지정하지 않은 서비스의 경로도 503을 반환한다. 토큰 갱신, 401 재시도, 세션 잠금과 503 처리는 프로필 경로와 같다.
 관리자 경로(카테고리 관리, 검수)와 데스크톱 Bearer 경로는 열지 않는다.

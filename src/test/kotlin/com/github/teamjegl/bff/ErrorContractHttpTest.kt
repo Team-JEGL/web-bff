@@ -5,18 +5,28 @@ import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import jakarta.servlet.Filter
+import jakarta.servlet.http.HttpServletRequest
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.extension.ExtendWith
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.doThrow
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestConfiguration
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.boot.web.servlet.FilterRegistrationBean
+import org.springframework.context.annotation.Bean
+import org.springframework.core.Ordered
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.security.oauth2.client.web.HttpSessionOAuth2AuthorizationRequestRepository
+import org.springframework.session.web.http.SessionRepositoryFilter
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
@@ -31,6 +41,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val SESSION_PATH = "/api/v1/session"
@@ -38,6 +49,8 @@ private const val LOGIN_PATH = "/api/v1/auth/login"
 private const val CALLBACK_PATH = "/api/v1/auth/callback"
 private const val LOGOUT_PATH = "/api/v1/auth/logout"
 private const val SENSITIVE = "sensitive-detail"
+private const val PROBE = "X-Test-Probe"
+private const val RECORDS = "bff:registration:*"
 private const val TRACE = "0123456789abcdef0123456789abcdef"
 private const val VERIFY = """{"token":"$PROOF"}"""
 
@@ -47,6 +60,7 @@ private const val VERIFY = """{"token":"$PROOF"}"""
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
+@ExtendWith(OutputCaptureExtension::class)
 class ErrorContractHttpTest(
     @param:LocalServerPort private val port: Int,
     @param:Autowired private val mapper: ObjectMapper,
@@ -108,12 +122,24 @@ class ErrorContractHttpTest(
     fun `logout refuses an unacceptable response before ending the session`() {
         val browser = signedIn()
         val before = issuerLogouts.get()
+        val revoked = issuerRevocations.get()
 
-        for (accept in listOf("text/plain", "application/problem+json")) {
+        val refused =
+            listOf(
+                "text/plain",
+                "application/problem+json",
+                "application/json;q=0",
+                "application/json;q=0, */*;q=1",
+                "*/*;q=1, application/json;q=0.0",
+                "application/*;q=0, */*",
+                "*/*;q=0",
+            )
+        for (accept in refused) {
             assertProblem(browser.send("POST", LOGOUT_PATH, "Accept" to accept), 406, "NOT_ACCEPTABLE", LOGOUT_PATH)
         }
 
         assertThat(issuerLogouts.get()).isEqualTo(before)
+        assertThat(issuerRevocations.get()).isEqualTo(revoked)
         assertThat(browser.send("GET", SESSION_PATH).body).contains(""""authenticated":true""")
         val done = browser.send("POST", LOGOUT_PATH, "Accept" to "application/json")
         assertThat(done.status).isEqualTo(200)
@@ -123,21 +149,67 @@ class ErrorContractHttpTest(
     }
 
     @Test
-    fun `unexpected failures answer 500 without the exception message`() {
+    fun `logout accepts every range that covers JSON`() {
+        val accepted =
+            listOf(
+                null,
+                "*/*",
+                "application/*",
+                "application/json;charset=UTF-8",
+                "*/*;q=0, application/json;q=0.1",
+                "text/html, */*;q=0.1",
+            )
+        for (accept in accepted) {
+            val headers = listOfNotNull(accept?.let { "Accept" to it }).toTypedArray()
+            assertThat(signedIn().send("POST", LOGOUT_PATH, *headers).status).describedAs(accept).isEqualTo(200)
+        }
+    }
+
+    @Test
+    fun `unexpected failures answer 500 without the exception message`(output: CapturedOutput) {
         val browsers = listOf(anonymous(), signedIn())
         doThrow(IllegalStateException(SENSITIVE)).`when`(sessions).findById(anyString())
         for (browser in browsers) {
             for ((method, path) in OPERATIONS) {
-                assertProblem(browser.send(method, path), 500, "INTERNAL_ERROR", path)
+                val response = browser.send(method, path)
+                assertProblem(response, 500, "INTERNAL_ERROR", path)
+                assertLogged(output, "UNHANDLED_FAILURE", response)
             }
         }
     }
 
     @Test
-    fun `failure inside a handler answers 500 without the exception message`() {
+    fun `failure inside a handler answers 500 without the exception message`(output: CapturedOutput) {
         val browsers = listOf(Browser(null), signedIn())
         doThrow(IllegalStateException(SENSITIVE)).`when`(authorizationRequests).saveAuthorizationRequest(any(), any(), any())
-        for (browser in browsers) assertProblem(browser.send("GET", LOGIN_PATH), 500, "INTERNAL_ERROR", LOGIN_PATH)
+        for (browser in browsers) {
+            val response = browser.send("GET", LOGIN_PATH)
+            assertProblem(response, 500, "INTERNAL_ERROR", LOGIN_PATH)
+            assertLogged(output, "UNHANDLED_FAILURE", response)
+        }
+    }
+
+    @Test
+    fun `failure during the error dispatch keeps the original status`(output: CapturedOutput) {
+        val browser = anonymous()
+        doThrow(IllegalStateException(SENSITIVE)).`when`(sessions).findById(anyString())
+        val response = browser.send("GET", "/api/v1//session")
+        assertProblem(response, 400, "VALIDATION_FAILED", "/api/v1//session")
+        assertLogged(output, "ERROR_DISPATCH_FAILED", response)
+    }
+
+    @Test
+    fun `failure after the response started closes the connection and hides the message`(output: CapturedOutput) {
+        val response = exchange("GET", SESSION_PATH, mapOf(PROBE to "committed"), "", "HTTP/1.1")
+        assertThat(response.status).isEqualTo(200)
+        // Without the last chunk the client can tell that the body is incomplete.
+        assertThat(response.body).contains("partial").doesNotContain("\r\n0\r\n", SENSITIVE)
+        assertThat(output.all).contains("code=RESPONSE_ABORTED exception=java.lang.IllegalStateException").doesNotContain(SENSITIVE)
+    }
+
+    @Test
+    fun `malformed relay query stays a client error`() {
+        assertProblem(signedIn().send("GET", "$TAGS?query=%ZZ"), 400, "VALIDATION_FAILED", TAGS)
     }
 
     @Test
@@ -183,20 +255,115 @@ class ErrorContractHttpTest(
     @Test
     fun `registration reports a reused key with another request as 422`() {
         val browser = anonymous()
+        val calls = accountCallsSeen.get()
         assertThat(browser.register(SIGNUP).status).isEqualTo(202)
         val reordered = """{"locale":"ko-KR","password":"test-private-value","email":"test@example.invalid"}"""
         assertThat(browser.register(reordered).status).isEqualTo(202)
-        val calls = accountCallsSeen.get()
+        assertThat(accountCallsSeen.get()).isEqualTo(calls + 1)
 
         val changes =
             listOf("test@example.invalid" to "other@example.invalid", "test-private-value" to "other-value", "ko-KR" to "en-US")
         for ((old, new) in changes) {
             assertProblem(browser.register(SIGNUP.replace(old, new)), 422, "IDEMPOTENCY_KEY_MISMATCH", REGISTRATIONS)
         }
-        assertThat(accountCallsSeen.get()).isEqualTo(calls)
-        val stored = redisClient.keys("bff:registration:*").map { redisClient.opsForValue().get(it) }
-        assertThat(stored.joinToString()).doesNotContain("example.invalid", "test-private-value")
+        assertThat(record()).doesNotContain("example.invalid", "test-private-value", ACCOUNT_KEY)
         assertThat(browser.register(SIGNUP).status).isEqualTo(202)
+        assertThat(accountCallsSeen.get()).isEqualTo(calls + 1)
+    }
+
+    @Test
+    fun `equal registrations from two sessions have unrelated fingerprints`() {
+        assertThat(anonymous().register(SIGNUP).status).isEqualTo(202)
+        assertThat(anonymous().register(SIGNUP).status).isEqualTo(202)
+        val fingerprints = redisClient.keys(RECORDS).map { requireNotNull(redisClient.opsForValue().get(it)).split(':')[3] }
+        assertThat(fingerprints).hasSize(2).doesNotHaveDuplicates()
+    }
+
+    @Test
+    fun `a stored registration that cannot be compared is neither replayed nor called a mismatch`() {
+        val browser = anonymous()
+        assertThat(browser.register(SIGNUP).status).isEqualTo(202)
+        val key = redisClient.keys(RECORDS).single()
+        val current = record().split(':')
+        val calls = accountCallsSeen.get()
+        val otherKey = current.toMutableList().apply { set(2, "0".repeat(16)) }.joinToString(":")
+        val otherVersion = "v0:" + current.drop(1).joinToString(":")
+        for (stored in listOf("accepted", "pending", "accepted:${current[3]}", otherKey, otherVersion)) {
+            redisClient.opsForValue().set(key, stored)
+            assertProblem(browser.register(SIGNUP), 503, "DEPENDENCY_UNAVAILABLE", REGISTRATIONS)
+            assertThat(record()).isEqualTo(stored)
+        }
+        assertThat(accountCallsSeen.get()).isEqualTo(calls)
+    }
+
+    @Test
+    fun `a request whose pending record expired cannot change the record of a later request`() {
+        val late: List<Pair<Int, (HttpExchange) -> Unit>> =
+            listOf(
+                202 to { it.issuerJson("""{"status":"VERIFICATION_PENDING"}""", 202) },
+                503 to { it.issuerJson("{}", 500) },
+            )
+        for ((status, answer) in late) {
+            val browser = anonymous()
+            var later = ""
+            accountAnswer = { first ->
+                accountAnswer = { it.issuerJson("""{"status":"VERIFICATION_PENDING"}""", 202) }
+                redisClient.delete(redisClient.keys(RECORDS))
+                assertThat(browser.register(SIGNUP).status).isEqualTo(202)
+                later = record()
+                answer(first)
+            }
+            assertThat(browser.register(SIGNUP).status).isEqualTo(status)
+            assertThat(later).contains(":accepted:")
+            assertThat(record()).isEqualTo(later)
+            redisClient.delete(redisClient.keys(RECORDS))
+        }
+    }
+
+    @Test
+    fun `a registration accepted by auth-service stays pending when Redis then refuses the record`() {
+        val browser = anonymous()
+        val calls = accountCallsSeen.get()
+        accountAnswer = {
+            acl("-set")
+            it.issuerJson("""{"status":"VERIFICATION_PENDING"}""", 202)
+        }
+        try {
+            assertProblem(browser.register(SIGNUP), 503, "DEPENDENCY_UNAVAILABLE", REGISTRATIONS)
+        } finally {
+            acl("+set")
+        }
+        assertRetryAfterExpiry(browser, calls)
+    }
+
+    @Test
+    fun `a lost auth-service answer blocks the key until the pending record expires`() {
+        val browser = anonymous()
+        val calls = accountCallsSeen.get()
+        accountAnswer = { it.close() }
+        assertProblem(browser.register(SIGNUP), 503, "DEPENDENCY_UNAVAILABLE", REGISTRATIONS)
+        assertRetryAfterExpiry(browser, calls)
+    }
+
+    private fun assertRetryAfterExpiry(
+        browser: Browser,
+        calls: Int,
+    ) {
+        accountAnswer = { it.issuerJson("""{"status":"VERIFICATION_PENDING"}""", 202) }
+        assertThat(record()).contains(":pending:")
+        assertThat(redisClient.getExpire(redisClient.keys(RECORDS).single())).isBetween(1, 30)
+        assertProblem(browser.register(SIGNUP), 429, "RATE_LIMITED", REGISTRATIONS)
+        assertProblem(browser.register(SIGNUP.replace("ko-KR", "en-US")), 422, "IDEMPOTENCY_KEY_MISMATCH", REGISTRATIONS)
+        assertThat(accountCallsSeen.get()).isEqualTo(calls + 1)
+        redisClient.delete(redisClient.keys(RECORDS))
+        assertThat(browser.register(SIGNUP).status).isEqualTo(202)
+        assertThat(accountCallsSeen.get()).isEqualTo(calls + 2)
+    }
+
+    private fun record() = requireNotNull(redisClient.opsForValue().get(redisClient.keys(RECORDS).single()))
+
+    private fun acl(rule: String) {
+        assertThat(redis.execInContainer("redis-cli", "ACL", "SETUSER", "default", rule).stdout.trim()).isEqualTo("OK")
     }
 
     @Test
@@ -246,6 +413,28 @@ class ErrorContractHttpTest(
             assertProblem(anonymous().send(method, "/error"), 401, "BFF_SESSION_REQUIRED", "/error")
             assertProblem(signedIn().send(method, "/error"), 403, "BFF_FORBIDDEN", "/error")
         }
+        for ((browser, denied) in listOf(anonymous() to 401, signedIn() to 403)) {
+            for (path in listOf("/error?status=500", "/error/", "/error/x", "/ERROR", "/%65rror", "/error.html")) {
+                assertThat(browser.send("GET", path).status).describedAs(path).isEqualTo(denied)
+            }
+            for (path in listOf("//error", "/error;x=1", "/./error", "/x/../error")) {
+                val response = browser.send("GET", path)
+                assertThat(response.status).describedAs(path).isIn(400, denied)
+                assertThat(response.body).doesNotContain("INTERNAL_ERROR")
+            }
+        }
+    }
+
+    @Test
+    fun `error path stays closed to forward and async dispatches`() {
+        // The session filter does not run for a forward, so even a signed-in browser is anonymous there.
+        for ((dispatch, signedInStatus) in listOf("forward" to 401, "async" to 403)) {
+            for ((browser, denied) in listOf(anonymous() to 401, signedIn() to signedInStatus)) {
+                val response = browser.send("GET", SESSION_PATH, PROBE to dispatch)
+                assertThat(response.status).describedAs(dispatch).isEqualTo(denied)
+                assertThat(response.body).contains(if (denied == 401) "BFF_SESSION_REQUIRED" else "BFF_FORBIDDEN")
+            }
+        }
     }
 
     @Test
@@ -275,6 +464,17 @@ class ErrorContractHttpTest(
         assertThat(problem.path("instance").asString()).isEqualTo(path)
         assertThat(problem.path("code").asString()).isEqualTo(code)
         assertThat(problem.path("traceId").asString()).matches("[0-9a-f]{32}")
+    }
+
+    private fun assertLogged(
+        output: CapturedOutput,
+        code: String,
+        response: Answer,
+    ) {
+        val trace = mapper.readTree(response.body).path("traceId").asString()
+        assertThat(output.all)
+            .contains("code=$code exception=java.lang.IllegalStateException traceId=$trace")
+            .doesNotContain(SENSITIVE)
     }
 
     private class Answer(
@@ -319,21 +519,19 @@ class ErrorContractHttpTest(
         target: String,
         headers: Map<String, String>,
         body: String,
+        version: String = "HTTP/1.0",
     ): Answer =
         Socket("127.0.0.1", port).use { socket ->
             socket.soTimeout = 20_000
             val lines = headers.map { (name, value) -> "$name: $value\r\n" }.joinToString("")
             val length = body.toByteArray().size
-            socket
-                .getOutputStream()
-                .write(
-                    "$method $target HTTP/1.0\r\nHost: 127.0.0.1\r\n${lines}Content-Length: $length\r\n\r\n$body".toByteArray(),
-                )
+            val head = "$method $target $version\r\nHost: 127.0.0.1\r\nConnection: close\r\n${lines}Content-Length: $length"
+            socket.getOutputStream().write("$head\r\n\r\n$body".toByteArray())
             val text = socket.getInputStream().readAllBytes().decodeToString()
-            val head = text.substringBefore("\r\n\r\n").split("\r\n")
+            val answer = text.substringBefore("\r\n\r\n").split("\r\n")
             Answer(
-                head.first().split(' ')[1].toInt(),
-                head.drop(1).map { it.substringBefore(':') to it.substringAfter(':').trim() },
+                answer.first().split(' ')[1].toInt(),
+                answer.drop(1).map { it.substringBefore(':') to it.substringAfter(':').trim() },
                 text.substringAfter("\r\n\r\n"),
             )
         }
@@ -351,6 +549,35 @@ class ErrorContractHttpTest(
             exchange("GET", "$CALLBACK_PATH?code=mock-code&state=$state", mapOf("Cookie" to cookieOf(login)), "")
         assertThat(callback.header("Location")).isEqualTo("/")
         return Browser(cookieOf(callback), true)
+    }
+
+    /** Triggers container behavior that no production path uses. It runs before every other filter. */
+    @TestConfiguration(proxyBeanMethods = false)
+    class Probes {
+        @Bean
+        fun probe() =
+            FilterRegistrationBean(
+                Filter { request, response, chain ->
+                    when ((request as HttpServletRequest).getHeader(PROBE)) {
+                        "forward" -> request.getRequestDispatcher("/error").forward(request, response)
+                        "async" -> request.startAsync().dispatch("/error")
+                        else -> chain.doFilter(request, response)
+                    }
+                },
+            ).apply { order = Ordered.HIGHEST_PRECEDENCE }
+
+        @Bean
+        fun committedProbe() =
+            FilterRegistrationBean(
+                Filter { request, response, chain ->
+                    if ((request as HttpServletRequest).getHeader(PROBE) == "committed") {
+                        response.writer.write("partial")
+                        response.flushBuffer()
+                        error(SENSITIVE)
+                    }
+                    chain.doFilter(request, response)
+                },
+            ).apply { order = SessionRepositoryFilter.DEFAULT_ORDER }
     }
 
     class RedisContainer : GenericContainer<RedisContainer>(DockerImageName.parse("redis:7.4-alpine"))
@@ -380,9 +607,11 @@ class ErrorContractHttpTest(
 
         private val accountCallsSeen = AtomicInteger()
         private val issuerLogouts = AtomicInteger()
+        private val issuerRevocations = AtomicInteger()
         private val signingKey = RSAKeyGenerator(2048).keyID("issuer").algorithm(JWSAlgorithm.RS256).generate()
         private val keyFile = Files.createTempFile("bff-test", ".jwk")
-        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        private val serverExecutor = Executors.newCachedThreadPool()
+        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply { executor = serverExecutor }
         private val issuer = "http://127.0.0.1:${server.address.port}"
 
         @Container
@@ -401,7 +630,10 @@ class ErrorContractHttpTest(
                 )
             }
             server.createContext("/jwks") { it.issuerJson(JWKSet(signingKey.toPublicJWK()).toString()) }
-            server.createContext("/revoke") { it.issuerJson("{}") }
+            server.createContext("/revoke") {
+                issuerRevocations.incrementAndGet()
+                it.issuerJson("{}")
+            }
             server.createContext("/token") { exchange ->
                 val form = exchange.requestBody.bufferedReader().use { it.readText() }
                 exchange.issuerJson(if ("client_credentials" in form) serviceToken() else userTokens())
@@ -479,6 +711,7 @@ class ErrorContractHttpTest(
         @AfterAll
         fun stopIssuer() {
             server.stop(0)
+            serverExecutor.shutdownNow()
             Files.deleteIfExists(keyFile)
         }
     }

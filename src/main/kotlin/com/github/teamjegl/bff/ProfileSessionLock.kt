@@ -24,6 +24,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+/** Deletes a key only while it still holds the caller's own value. */
+internal val DELETE_IF_EQUAL =
+    DefaultRedisScript(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+        Long::class.javaObjectType,
+    )
+
 internal val SESSION_ID = Regex("[0-9a-f-]{36}")
 
 internal val SESSION_TOKEN_REQUEST =
@@ -124,7 +131,7 @@ class ProfileSessionLock(
         } finally {
             renewal.cancel(false)
             try {
-                redis.execute(RELEASE, listOf(key), owner)
+                redis.execute(DELETE_IF_EQUAL, listOf(key), owner)
             } catch (_: DataAccessException) {
                 // The lease expires even when Redis is temporarily unreachable.
             }
@@ -382,11 +389,6 @@ class ProfileSessionLock(
         val ISSUER_SID_FIELD: ByteArray = "sessionAttr:$ISSUER_SID".toByteArray(Charsets.UTF_8)
         val EXPIRES_AT_FIELD: ByteArray = "sessionAttr:$EXPIRES_AT".toByteArray(Charsets.UTF_8)
 
-        val RELEASE =
-            DefaultRedisScript(
-                "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-                Long::class.javaObjectType,
-            )
         val RENEW =
             DefaultRedisScript(
                 "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",

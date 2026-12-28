@@ -833,10 +833,10 @@ class RelayHttpTest(
                 404,
                 "application/problem+json",
                 """
-                {"type":"urn:team-jegl:problem:content-not-found","title":"Not Found","status":404,
+                {"type":"urn:team-jegl:problem:content-not-found","title":"private title","status":404,
                 "code":"CONTENT_NOT_FOUND","traceId":"0123456789abcdef0123456789abcdef","instance":"/internal/x",
                 "detail":"No content","exception":"org.hibernate.ObjectNotFoundException","stackTrace":["at db"],
-                "errors":[{"pointer":"/contentId","code":"NOT_FOUND","detail":"missing"}]}
+                "errors":[{"pointer":"/contentId","code":"NOT_FOUND","detail":"missing"},{"pointer":"/user@example.invalid","code":"UNKNOWN"}]}
                 """.trimIndent(),
             )
         val result =
@@ -844,12 +844,15 @@ class RelayHttpTest(
                 .perform(session.request(HttpMethod.GET, "/api/v1/contents/$CONTENT"))
                 .expectProblem(404, "CONTENT_NOT_FOUND", "/api/v1/contents/$CONTENT")
                 .andExpect(jsonPath("$.traceId").value("0123456789abcdef0123456789abcdef"))
-                .andExpect(jsonPath("$.detail").value("No content"))
+                .andExpect(jsonPath("$.title").value("Not Found"))
+                .andExpect(jsonPath("$.detail").doesNotExist())
                 .andExpect(jsonPath("$.errors[0].pointer").value("/contentId"))
-                .andExpect(jsonPath("$.errors[0].detail").value("missing"))
+                .andExpect(jsonPath("$.errors[0].code").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.errors[0].detail").doesNotExist())
+                .andExpect(jsonPath("$.errors.length()").value(1))
                 .andReturn()
                 .response.contentAsString
-        assertThat(result).doesNotContain("exception", "stackTrace", "hibernate", "/internal/x")
+        assertThat(result).doesNotContain("exception", "stackTrace", "hibernate", "/internal/x", "private title", "example.invalid")
     }
 
     @Test
@@ -876,9 +879,8 @@ class RelayHttpTest(
                     .contentType("application/json")
                     .content("{}"),
             ).expectProblem(409, "CONTENT_CONFLICT", "/api/v1/contents")
-            .andExpect(jsonPath("$.title").value(title))
-            .andExpect(jsonPath("$.detail").value(detail))
-            .andExpect(jsonPath("$.errors[0].detail").value(errorDetail))
+            .andExpect(jsonPath("$.title").value("Conflict"))
+            .andExpect(jsonPath("$.errors[0].pointer").value("/title"))
     }
 
     @Test
