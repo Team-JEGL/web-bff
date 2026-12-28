@@ -1,5 +1,6 @@
 package com.github.teamjegl.bff
 
+import jakarta.servlet.RequestDispatcher
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
@@ -31,7 +32,8 @@ class ProblemResponses(
                 "type" to "urn:team-jegl:problem:${code.lowercase().replace('_', '-')}",
                 "title" to status.reasonPhrase,
                 "status" to status.value(),
-                "instance" to request.requestURI,
+                // An error dispatch runs on `/error`; report the requested path instead.
+                "instance" to (request.getAttribute(RequestDispatcher.ERROR_REQUEST_URI) as? String ?: request.requestURI),
                 "code" to code,
                 "traceId" to traceId,
             ),

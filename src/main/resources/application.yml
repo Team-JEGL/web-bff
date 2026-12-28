@@ -4,6 +4,10 @@ spring:
   data:
     redis:
       timeout: 3s
+  servlet:
+    # No operation accepts multipart. Parsing it first would hide the answer the operation gives for a wrong media type.
+    multipart:
+      enabled: false
 server:
   # Registration limits need the real peer address. The BFF reads X-Forwarded-For itself, from trusted proxies only.
   forward-headers-strategy: none

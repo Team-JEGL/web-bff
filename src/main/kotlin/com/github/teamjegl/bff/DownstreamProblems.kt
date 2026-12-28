@@ -1,5 +1,6 @@
 package com.github.teamjegl.bff
 
+import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.client.ClientHttpResponse
 import tools.jackson.databind.JsonNode
@@ -36,6 +37,7 @@ internal class ProblemRelay(
  * Reads a downstream 4xx or 5xx body for the browser, or returns null when the caller must answer 503 instead: the
  * body is not `application/problem+json`, exceeds the limit, fails [contractProblem] or holds a secret.
  * A 5xx keeps only [REQUIRED_PROBLEM_FIELDS], because `detail` and `errors` could expose internal error text.
+ * The title of a 500 is replaced with the fixed reason phrase for the same reason.
  * Malformed JSON and read failures throw, and every caller maps those to 503 as well.
  */
 internal fun downstreamProblem(
@@ -48,10 +50,9 @@ internal fun downstreamProblem(
         downstreamObject(response, MediaType.APPLICATION_PROBLEM_JSON, mapper, relay.limit)
             ?.let { contractProblem(it, response.statusCode.value(), relay.instance) }
             ?.retain(members)
-    return problem
-        ?.let(mapper::writeValueAsString)
-        ?.takeIf { json -> relay.secrets.none(json::contains) }
-        ?.toByteArray()
+    if (problem == null || mapper.writeValueAsString(problem).let { json -> relay.secrets.any(json::contains) }) return null
+    if (response.statusCode == HttpStatus.INTERNAL_SERVER_ERROR) problem.put("title", HttpStatus.INTERNAL_SERVER_ERROR.reasonPhrase)
+    return mapper.writeValueAsBytes(problem)
 }
 
 /** Reads a JSON object of the given media type, or null when the type, size or JSON kind does not match. */

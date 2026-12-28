@@ -266,7 +266,6 @@ class ErrorContractHttpTest(
         assertThat(response.header("Content-Type")).startsWith("application/problem+json")
         assertThat(response.headers.filter { it.first.equals("Cache-Control", true) }.map { it.second }).containsExactly("no-store")
         assertThat(response.headers.toString()).doesNotContain(SENSITIVE)
-        // A TRACE answer has no visible difference in members, so one exact check covers every status.
         val problem = mapper.readTree(response.body)
         assertThat(problem.propertyNames()).containsExactlyInAnyOrder("type", "title", "status", "instance", "code", "traceId")
         assertThat(problem.path("type").asString()).isEqualTo("urn:team-jegl:problem:${code.lowercase().replace('_', '-')}")

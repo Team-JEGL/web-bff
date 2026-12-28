@@ -43,7 +43,8 @@ OP에는 BFF 공개 키의 JWKS URL과 `<BFF_BROWSER_ORIGIN>/api/v1/auth/callbac
 `history.replaceState`로 URL에서 제거한다. 프록시와 분석 도구에도 쿼리, 인증 헤더와 본문을 기록하지 않는다.
 
 가입 입력을 변경하면 새 키를 사용한다. 같은 익명 세션의 같은 키로 접수된 202는 Redis에 하루 동안
-성공 표시만 남겨 재사용한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 429는 `Retry-After`를 따른다.
+성공 표시와 요청의 HMAC만 남겨 재사용한다. 같은 키로 이메일·비밀번호·locale 중 하나라도 다른 요청이 오면
+Auth를 호출하지 않고 422 `IDEMPOTENCY_KEY_MISMATCH`로 거부한다. 처리 중에는 최대 30초간 중복 요청을 막는다. 429는 `Retry-After`를 따른다.
 잘못된 입력은 400, CSRF·출처 거부는 403, 의존성 오류는 503이다.
 
 ### 가입·이메일 인증 요청 제한
@@ -129,6 +130,21 @@ HTTP 503 `{"error":"DEPENDENCY_UNAVAILABLE"}`을 반환하고 세션을 폐기�
 
 Back-Channel Logout 엔드포인트의 오류 본문은 Problem이 아니라 `application/json`의 `{"error": "<코드>"}`이다.
 OAuth/OIDC 프로토콜 엔드포인트는 Problem 규약의 예외다. 유효하지 않은 `logout_token`에는 400 `LOGOUT_TOKEN_INVALID`를 반환한다.
+
+## 공통 오류 응답
+
+컨테이너의 내부 오류 디스패치는 원래 상태를 유지한 채 공통 Problem으로 응답한다. 외부에서 직접 부르는 `/error`는
+계속 401·403으로 막는다. 접근 권한이 없는 경로와 메서드도 405가 아니라 기존처럼 401·403이다.
+
+| 상태 | `code` | 비고 |
+|---|---|---|
+| 400 | `VALIDATION_FAILED` | 방화벽이 거부한 URL·메서드, 콜백의 잘못된 쿼리 인코딩. 로그인 쿼리는 `BFF_RETURN_TO_INVALID` |
+| 405 | `METHOD_NOT_ALLOWED` | `Allow` 헤더 포함 |
+| 406 | `NOT_ACCEPTABLE` | 로그아웃은 세션을 종료하기 전에 거부한다 |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | 가입·이메일 인증의 잘못된 미디어 타입은 400 `VALIDATION_FAILED` |
+| 500 | `INTERNAL_ERROR` | 하위 서비스의 500은 검증한 `code`·`type`·`traceId`를 유지한다 |
+
+500은 자체 오류와 하위 오류 모두 `title`이 `Internal Server Error`이고 필수 6개 필드만 있다. 예외 메시지는 응답에 넣지 않는다.
 
 ## 본인 프로필
 

@@ -146,6 +146,9 @@ internal class RegistrationLimits(
     fun allowVerification(request: HttpServletRequest): Boolean =
         take(Counter("verification:source", sources.of(request), policy.verificationSource))
 
+    /** Identifies a request body in Redis without making its email or password guessable from there. */
+    fun fingerprint(request: String): String = HexFormat.of().formatHex(hmac(secret, "registration request v1\n$request"))
+
     @Suppress("SpreadOperator")
     private fun take(vararg counters: Counter): Boolean {
         val arguments =

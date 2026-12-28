@@ -1,10 +1,8 @@
 package com.github.teamjegl.bff
 
 import jakarta.servlet.FilterChain
-import jakarta.servlet.RequestDispatcher
 import jakarta.servlet.ServletException
 import jakarta.servlet.http.HttpServletRequest
-import jakarta.servlet.http.HttpServletRequestWrapper
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
 import org.springframework.core.annotation.Order
@@ -62,14 +60,7 @@ class SessionStoreFailureFilter(
         kept.forEach { (name, values) -> values.forEach { response.addHeader(name, it) } }
         // A request rejected before the security chain reaches the error dispatch without this header.
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store")
-        problems.write(OriginalUri(request), response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
-    }
-
-    /** Reports the requested path instead of `/error` when the failure happens in the error dispatch. */
-    private class OriginalUri(
-        request: HttpServletRequest,
-    ) : HttpServletRequestWrapper(request) {
-        override fun getRequestURI(): String = getAttribute(RequestDispatcher.ERROR_REQUEST_URI) as? String ?: super.getRequestURI()
+        problems.write(request, response, HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE")
     }
 
     private companion object {

@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.dao.DataAccessException
 import org.springframework.http.HttpStatus
+import org.springframework.http.MediaType
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
 import org.springframework.security.oauth2.client.authentication.OAuth2AuthenticationToken
 import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository
@@ -72,7 +73,8 @@ class SessionHttp(
         redirect(response, authorization.authorizationRequestUri)
     }
 
-    @PostMapping("/api/v1/auth/logout")
+    // `produces` rejects an unacceptable response with 406 before the session ends.
+    @PostMapping("/api/v1/auth/logout", produces = [MediaType.APPLICATION_JSON_VALUE])
     @Suppress("ReturnCount")
     fun logout(
         authentication: OAuth2AuthenticationToken,

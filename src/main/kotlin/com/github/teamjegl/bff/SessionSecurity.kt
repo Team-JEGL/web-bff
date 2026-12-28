@@ -1,6 +1,7 @@
 package com.github.teamjegl.bff
 
 import com.nimbusds.jwt.SignedJWT
+import jakarta.servlet.DispatcherType
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
@@ -15,6 +16,7 @@ import org.springframework.data.redis.connection.RedisConnectionFactory
 import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
+import org.springframework.security.config.annotation.web.configurers.AuthorizeHttpRequestsConfigurer
 import org.springframework.security.config.http.SessionCreationPolicy
 import org.springframework.security.core.context.SecurityContext
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient
@@ -43,6 +45,8 @@ import java.time.Instant
 
 private val backChannelLogout = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, BACKCHANNEL_LOGOUT_PATH)
 
+internal const val LOGIN_PATH = "/api/v1/auth/login"
+internal const val CALLBACK_PATH = "/api/v1/auth/callback"
 internal const val RETURN_TO = "bff.returnTo"
 internal const val EXPIRES_AT = "bff.expiresAt"
 internal const val TOKEN_VERSION = "bff.tokenVersion"
@@ -115,17 +119,8 @@ class SessionSecurity {
             .addFilterBefore(
                 SessionBoundary(policy, problems, revocations, authorizedClients, cookies),
                 SecurityContextHolderFilter::class.java,
-            ).authorizeHttpRequests {
-                it
-                    .requestMatchers("/api/v1/session", "/api/v1/auth/login", "/api/v1/auth/callback")
-                    .permitAll()
-                    .requestMatchers(HttpMethod.POST, REGISTRATIONS, VERIFICATIONS)
-                    .anonymous()
-                    .requestMatchers(SESSION_TOKEN_REQUEST)
-                    .authenticated()
-                    .anyRequest()
-                    .denyAll()
-            }.requestCache { it.disable() }
+            ).authorizeHttpRequests(::authorize)
+            .requestCache { it.disable() }
             .cors { it.disable() }
             .logout { it.disable() }
             .sessionManagement { it.sessionFixation { fixation -> fixation.changeSessionId() } }
@@ -145,11 +140,11 @@ class SessionSecurity {
                 }
             }.oauth2Login { login ->
                 login
-                    .loginPage("/api/v1/auth/login")
+                    .loginPage(LOGIN_PATH)
                     .clientRegistrationRepository(clients)
                     .authorizedClientRepository(authorizedClients)
                     .authorizationEndpoint { it.authorizationRequestRepository(authorizationRequests) }
-                    .redirectionEndpoint { it.baseUri("/api/v1/auth/callback") }
+                    .redirectionEndpoint { it.baseUri(CALLBACK_PATH) }
                     .tokenEndpoint { it.accessTokenResponseClient(codeExchange) }
                     .userInfoEndpoint {
                         val delegate = OidcUserService().apply { setRetrieveUserInfo { false } }
@@ -167,6 +162,21 @@ class SessionSecurity {
                         )
                     }.failureHandler { _, response, _ -> redirect(response, LOGIN_FAILED) }
             }.build()
+    }
+
+    private fun authorize(requests: AuthorizeHttpRequestsConfigurer<HttpSecurity>.AuthorizationManagerRequestMatcherRegistry) {
+        requests
+            // Without this, denyAll turns the original error status into 401 or 403. A client cannot choose the dispatcher type.
+            .dispatcherTypeMatchers(DispatcherType.ERROR)
+            .permitAll()
+            .requestMatchers("/api/v1/session", LOGIN_PATH, CALLBACK_PATH)
+            .permitAll()
+            .requestMatchers(HttpMethod.POST, REGISTRATIONS, VERIFICATIONS)
+            .anonymous()
+            .requestMatchers(SESSION_TOKEN_REQUEST)
+            .authenticated()
+            .anyRequest()
+            .denyAll()
     }
 
     @Suppress("LongParameterList")
@@ -248,7 +258,24 @@ private class SessionBoundary(
         if (request.method !in safeMethods && request.getHeader("X-CSRF-Token").isNullOrBlank()) {
             return problems.write(request, response, HttpStatus.FORBIDDEN, "BFF_CSRF_INVALID")
         }
+        malformedQueryCode(request)?.let { return problems.write(request, response, HttpStatus.BAD_REQUEST, it) }
         chain.doFilter(request, response)
+    }
+
+    /** Reads the parameters before login code does, because the servlet API reports malformed encoding as an [IllegalStateException]. */
+    private fun malformedQueryCode(request: HttpServletRequest): String? {
+        val code =
+            when (request.servletPath) {
+                LOGIN_PATH -> "BFF_RETURN_TO_INVALID".takeIf { request.method in safeMethods }
+                CALLBACK_PATH -> "VALIDATION_FAILED"
+                else -> null
+            } ?: return null
+        return try {
+            request.parameterMap
+            null
+        } catch (_: IllegalStateException) {
+            code
+        }
     }
 
     private fun invalidateExpiredOrRevokedSession(request: HttpServletRequest): Boolean {
