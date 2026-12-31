@@ -21,9 +21,12 @@ class SessionStoreException(
     val failure: SessionStoreFailure =
         when {
             cause is RedisConnectionFailureException || cause is QueryTimeoutException -> SessionStoreFailure.CONNECTION
+
             generateSequence<Throwable>(cause) { it.cause }.any { it is RedisCommandExecutionException } -> SessionStoreFailure.COMMAND
+
             // A reset during an in-flight command bypasses Spring’s connection exception translation.
             cause.cause is RedisException && cause.cause?.cause is SocketException -> SessionStoreFailure.CONNECTION
+
             else -> SessionStoreFailure.OTHER
         }
 }
