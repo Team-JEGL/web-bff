@@ -12,34 +12,45 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import javax.net.ssl.SSLException
 
+internal val DISCOVERY_TIMEOUT: Duration = Duration.ofSeconds(60)
 private val logger = LoggerFactory.getLogger("OidcDiscovery")
 
 // Keep registration synchronous, including when the last HTTP call stalls.
 internal fun <T> awaitDiscovery(
-    timeout: Duration = Duration.ofSeconds(30),
+    timeout: Duration = DISCOVERY_TIMEOUT,
     interval: Duration = Duration.ofSeconds(1),
     discover: () -> T,
 ): T {
-    val task = FutureTask { retryDiscovery(interval, discover) }
+    val start = System.nanoTime()
+
+    fun elapsed() = Duration.ofNanos(System.nanoTime() - start)
+
+    val task = FutureTask { retryDiscovery(timeout, interval, ::elapsed, Thread::sleep, discover) }
     Thread.startVirtualThread(task)
     return try {
-        task.waitForResult(timeout)
+        task.waitForResult(timeout - elapsed())
     } catch (failure: TimeoutException) {
         throw IllegalStateException("OIDC discovery timed out after $timeout", failure)
     } catch (failure: ExecutionException) {
-        throw IllegalStateException("OIDC discovery failed", failure)
+        val message = if (failure.cause is TimeoutException) "OIDC discovery timed out after $timeout" else "OIDC discovery failed"
+        throw IllegalStateException(message, failure)
     } finally {
         task.cancel(true)
     }
 }
 
-private fun <T> retryDiscovery(
+internal fun <T> retryDiscovery(
+    timeout: Duration,
     interval: Duration,
+    elapsed: () -> Duration,
+    pause: (Duration) -> Unit,
     discover: () -> T,
 ): T {
-    while (true) {
+    while (elapsed() < timeout) {
         try {
-            return discover()
+            val result = discover()
+            if (elapsed() < timeout) return result
+            break
         } catch (failure: IllegalArgumentException) {
             val causes = generateSequence<Throwable>(failure) { it.cause }.toList()
             if (causes.none { it is ResourceAccessException } ||
@@ -49,9 +60,10 @@ private fun <T> retryDiscovery(
                 throw failure
             }
             logger.warn("OIDC discovery connection unavailable, retrying in {}", interval)
-            Thread.sleep(interval)
+            pause(minOf(interval, timeout - elapsed()))
         }
     }
+    throw TimeoutException()
 }
 
 private fun Throwable.isConnectionFailure() = this is ConnectException || this is SocketTimeoutException || this is HttpTimeoutException
