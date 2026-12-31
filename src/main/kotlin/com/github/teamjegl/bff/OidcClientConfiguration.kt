@@ -54,8 +54,7 @@ data class BffPolicy(
 class OidcClientConfiguration {
     @Bean
     fun registration(policy: BffPolicy): ClientRegistration =
-        ClientRegistrations
-            .fromOidcIssuerLocation(policy.issuer.toString())
+        awaitDiscovery { ClientRegistrations.fromOidcIssuerLocation(policy.issuer.toString()) }
             .registrationId("platform")
             .clientId(policy.clientId)
             .clientAuthenticationMethod(ClientAuthenticationMethod.PRIVATE_KEY_JWT)
