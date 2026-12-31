@@ -12,6 +12,8 @@ Phase 06의 웹 세션 및 로그인 서비스. Java 25와 Redis가 필요하다
 
 ## 런타임 설정
 
+기동 시 Auth의 OIDC discovery가 완료되어야 요청을 받습니다. 첫 조회는 즉시 수행하며 연결 거절이나 연결·응답 시간 초과가 발생하면 1초 후 다시 시도합니다. 진행 중인 조회를 포함해 총 30초가 지나면 `OIDC discovery timed out`으로 기동을 중단합니다. TLS 검증 실패, issuer 불일치, HTTP 오류나 잘못된 메타데이터는 재시도하지 않고 `OIDC discovery failed`와 원인을 남깁니다.
+
 | 환경 변수 | 값 |
 | --- | --- |
 | `BFF_ISSUER` | auth-service의 공개 OIDC issuer URL |
